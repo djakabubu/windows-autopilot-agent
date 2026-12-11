@@ -11,6 +11,40 @@ from desktop_backend import DesktopBridge
 
 
 class DesktopBridgeTests(unittest.TestCase):
+    def test_overlay_receives_its_own_copy_of_events(self):
+        bridge = DesktopBridge()
+        overlay_events = bridge.subscribe_overlay_events()
+
+        bridge._emit({"type": "status", "status": "acting"})
+
+        self.assertEqual(bridge.poll_events(), [{"type": "status", "status": "acting"}])
+        self.assertEqual(
+            overlay_events.get_nowait(),
+            {"type": "status", "status": "acting"},
+        )
+        bridge.unsubscribe_overlay_events(overlay_events)
+
+    def test_approval_decision_is_emitted_for_the_main_window(self):
+        bridge = DesktopBridge()
+        approval_event = threading.Event()
+        bridge._pending_approval = {
+            "id": "approval-id",
+            "command": "Get-Process",
+            "approved": False,
+            "event": approval_event,
+        }
+
+        self.assertEqual(
+            bridge.respond_to_approval("approval-id", True),
+            {"ok": True},
+        )
+
+        self.assertEqual(
+            bridge.poll_events(),
+            [{"type": "approval_decided", "id": "approval-id", "approved": True}],
+        )
+        self.assertTrue(approval_event.is_set())
+
     def test_approval_levels_are_validated_and_reported(self):
         bridge = DesktopBridge()
 

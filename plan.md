@@ -67,7 +67,7 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 
 ## Current Status
 
-- Repository: `djakabubu/windows-autopilot-agent`; branch: `UserInterfaceAnimated`; ultimo commit presente all'inizio di questo intervento: `b0aeab9` (`mi piace`). Modifiche correnti non committate.
+- Repository: `djakabubu/windows-autopilot-agent`; branch: `ComputerUse`; ultimo commit: `f697200` (`Add screen capture and input automation for Windows`). Modifiche locali correnti: pannello overlay Winzi topmost, inoltro eventi e aggiornamento README/test.
 - Il repository aveva modifiche locali a `plan.md` prima dell'integrazione della GUI; le modifiche preesistenti sono state mantenute e aggiornate in questo piano. La GUI e il frontend sono attualmente modifiche locali non ancora committate.
 - L'applicazione attuale è una CLI Python per Windows. Il ciclo modello/attività, la valutazione del rischio dei comandi, le richieste di conferma e l'esecuzione di processi PowerShell sono implementati in `windows_autopilot.py`.
 - La CLI mantiene `print()` e `input()` tramite un adattatore; il ciclo condiviso ora produce eventi strutturati. Modello e PowerShell girano in un worker quando chiamati dalla GUI, senza bloccare la finestra.
@@ -84,7 +84,7 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 - È stato creato un prototipo SVG animato: [mascot-organic-demo.svg](./mascot-organic-demo.svg). La UI React lo riusa come asset e pilota le transizioni di stato; le animazioni dettagliate della demo non sono ancora state portate tutte nella UI integrata.
 - È disponibile una finestra demo locale e interattiva: [mascot-chat-demo.html](./mascot-chat-demo.html). Usa tema chiaro per impostazione predefinita con selettore scuro. Gli occhi si muovono e sbattono le palpebre indipendentemente dallo stato; pensiero e azione scelgono tra tre varianti, evitando di ripetere subito quella precedente. L'azione mostra un documento, una cartella o una lente; il parlato anima la bocca. In caso di errore la mascotte assume un'espressione dispiaciuta e si assesta con un movimento delicato. Il flusso di approvazione è simulato: il motore non è collegato e non vengono eseguiti comandi.
 - Architettura attuale: React + TypeScript/Vite, UI statica servita via HTTP solo su loopback, API Python a operazioni limitate e motore Windows esistente.
-- La funzione `execute_shell_command` in `windows_autopilot.py` avvia PowerShell con stdout/stderr catturati e timeout; nella GUI usa `subprocess.CREATE_NO_WINDOW`, mantenendo output e codice di uscita. `run_gui.pyw` avvia l'host senza console quando lanciato tramite l'associazione Windows per i file `.pyw`.
+- La funzione `execute_shell_command` in `windows_autopilot.py` avvia PowerShell con stdout/stderr catturati e timeout; nella GUI usa `subprocess.CREATE_NO_WINDOW`, mantenendo output e codice di uscita. `winzi.pyw` avvia l'host senza console quando lanciato tramite l'associazione Windows per i file `.pyw`.
 - `CREATE_NO_WINDOW` nasconde la console di PowerShell, non eventuali finestre che un comando avvia autonomamente e non limita i privilegi del processo. Il comando e le richieste di conferma devono quindi restare visibili nella UI.
 - `run_gui.cmd` usa `launch_gui.vbs` per non lasciare una finestra di comando; il processo Python separato non ha console. Gli errori e le eccezioni non gestite sono scritti in `%LOCALAPPDATA%\WindowsAutopilotAgent\error.log`.
 - Per la richiesta marketing/UI: il titolo del frontend ora è Winzi; chat dell'utente/mascotte renderizzate con GitHub-flavored Markdown tramite ReactMarkdown senza HTML grezzo; favicon SVG della mascotte con viewBox ritagliato al disegno; le scorciatoie Cronologia/Impostazioni occupano l'area superiore della colonna mascotte. Cronologia e preferenze sono salvate nel localStorage del profilo browser. Le conferme sono configurabili per SAFE/CAUTION/DANGEROUS, tutte attive per default; i livelli deselezionati sono auto-approvati con avvisi nella UI. README aggiornato.
@@ -166,5 +166,7 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 - [x] Applicare le preferenze di approvazione nel motore GUI: livelli selezionati richiedono conferma, livelli deselezionati sono auto-approvati; predefiniti tutti selezionati.
 - [ ] Verificare manualmente launcher nascosto, Edge `--app`, browser di fallback, reload, chiusura e spegnimento del server, oltre ad approvazione/rifiuto, ridimensionamento e animazioni/espressioni sugli eventi veri.
 - [x] Aggiungere visione dello schermo e controllo di mouse/tastiera con azioni dedicate e conferme separate.
+- [x] Aggiungere un pannello Winzi topmost durante le attività, senza sottrarre il focus, con stato, spiegazione recente e conferme interattive.
+- [ ] Verificare manualmente su Windows che il pannello resti visibile sulle finestre aperte dall'agente, non sottragga il focus e permetta di approvare/rifiutare.
 - [ ] Verificare manualmente click, digitazione e hotkey su finestre reali e con RDP connesso/disconnesso.
 - [ ] Decidere e documentare il packaging/installer; lasciare revisione dei prompt/persona a una fase successiva.

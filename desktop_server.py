@@ -341,6 +341,14 @@ def run_server(managed: bool) -> None:
         app_dir / "ui" / "dist",
         managed,
     )
+    overlay = None
+    if os.name == "nt":
+        try:
+            from desktop_overlay import WinziOverlay
+
+            overlay = WinziOverlay(server.bridge)
+        except Exception:
+            write_error_log("Could not start Winzi status overlay", traceback.format_exc())
     if managed:
         server._schedule_shutdown(STARTUP_GRACE_SECONDS)
     try:
@@ -351,4 +359,6 @@ def run_server(managed: bool) -> None:
     finally:
         server.stopping.set()
         server.server_close()
+        if overlay is not None:
+            overlay.close()
         server.bridge.shutdown()

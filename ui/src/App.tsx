@@ -353,6 +353,8 @@ function App() {
             };
             setApprovals((current) => [...current, approval]);
             setStateWithVariant("approval");
+          } else if (event.type === "approval_decided") {
+            setApprovals((current) => current.filter((approval) => approval.id !== event.id));
           } else if (event.type === "command_result") {
             addMessage({
               kind: "result",

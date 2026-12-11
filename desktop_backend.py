@@ -69,6 +69,7 @@ class DesktopBridge:
 
     def __init__(self) -> None:
         self._events: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._overlay_events: Optional[queue.Queue[dict[str, Any]]] = None
         self._lock = threading.Lock()
         self._busy = False
         self._cancel_event: Optional[threading.Event] = None
@@ -131,6 +132,21 @@ class DesktopBridge:
             except queue.Empty:
                 return result
 
+    def subscribe_overlay_events(self) -> queue.Queue[dict[str, Any]]:
+        with self._lock:
+            if self._overlay_events is not None:
+                raise RuntimeError("È già collegato un overlay Winzi.")
+            self._overlay_events = queue.Queue()
+            return self._overlay_events
+
+    def unsubscribe_overlay_events(
+        self,
+        events: queue.Queue[dict[str, Any]],
+    ) -> None:
+        with self._lock:
+            if self._overlay_events is events:
+                self._overlay_events = None
+
     def start_task(self, prompt: str) -> dict[str, Any]:
         request = str(prompt or "").strip()
         if not request:
@@ -182,6 +198,11 @@ class DesktopBridge:
             )
             pending["approved"] = bool(approved)
             pending["event"].set()
+        self._emit({
+            "type": "approval_decided",
+            "id": approval_id,
+            "approved": bool(approved),
+        })
         return {"ok": True}
 
     def new_conversation(self) -> dict[str, Any]:
@@ -222,6 +243,10 @@ class DesktopBridge:
 
     def _emit(self, event: dict[str, Any]) -> None:
         self._events.put(event)
+        with self._lock:
+            overlay_events = self._overlay_events
+        if overlay_events is not None:
+            overlay_events.put(event)
 
     def _run_task(
         self,

@@ -12,6 +12,7 @@ export interface AgentEvent {
   code?: number;
   duration?: number;
   kind?: string;
+  approved?: boolean;
   image?: string;
   imageUrl?: string;
   imagePath?: string;
