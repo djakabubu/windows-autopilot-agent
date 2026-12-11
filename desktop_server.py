@@ -174,6 +174,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     payload.get("approvalId", ""),
                     payload.get("approved", False),
                 )
+            elif route == "/api/overlay-ack":
+                result = self.server.bridge.acknowledge_overlay_hidden()
             elif route == "/api/conversation":
                 result = self.server.bridge.new_conversation()
             elif route == "/api/settings/approvals":

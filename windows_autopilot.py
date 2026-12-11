@@ -1779,6 +1779,20 @@ def strip_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return stripped
 
 
+APPROVAL_SETTLE_SECONDS = 1.0
+
+
+def _pause_after_approval(cancel_event: Optional[threading.Event]) -> bool:
+    """Give the user a moment after approving before the action runs.
+
+    Returns True if the task was cancelled during the pause.
+    """
+    if cancel_event:
+        return cancel_event.wait(APPROVAL_SETTLE_SECONDS)
+    time.sleep(APPROVAL_SETTLE_SECONDS)
+    return False
+
+
 def _needs_approval(
     level: str,
     approval_levels: Optional[set[str]],
@@ -1972,6 +1986,9 @@ def iter_task_events(
                     continue
                 if decision == "all":
                     allow_computer_caution = True
+                if _pause_after_approval(cancel_event):
+                    yield {"type": "stopped"}
+                    return messages
 
             if cancel_event and cancel_event.is_set():
                 yield {"type": "stopped"}
@@ -2123,6 +2140,9 @@ def iter_task_events(
                 continue
             if decision == "all":
                 allow_caution = True
+            if _pause_after_approval(cancel_event):
+                yield {"type": "stopped"}
+                return messages
 
         if cancel_event and cancel_event.is_set():
             yield {"type": "stopped"}

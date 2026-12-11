@@ -168,6 +168,8 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 - [x] Aggiungere visione dello schermo e controllo di mouse/tastiera con azioni dedicate e conferme separate.
 - [x] Aggiungere un overlay Winzi topmost durante le attività, senza sottrarre il focus, con stato, spiegazione recente e conferme interattive.
 - [x] Ridisegnare l'overlay in stile Clippy: mascotte ambrata fluttuante (battito di ciglia, sguardo che segue il puntatore, espressioni per stato) con fumetto sopra la testa; processo separato che comunica via HTTP (`/api/overlay-events`, `/api/approval`).
+- [x] Overlay con mascotte disegnata in software su finestra a canale alfa (`UpdateLayeredWindow`) per bordi lisci e alone sfumato; overlay nascosto e confermato prima di ogni screenshot; pausa di un secondo dopo l'approvazione.
+- [ ] Verificare visivamente la mascotte aggiornata e lo screenshot senza overlay con Winzi riavviato (verifica bloccata: istanza già aperta sulla porta 43127).
 - [ ] Verificare manualmente su Windows che l'overlay resti visibile sulle finestre aperte dall'agente, non sottragga il focus e permetta di approvare/rifiutare.
 - [ ] Verificare manualmente click, digitazione e hotkey su finestre reali e con RDP connesso/disconnesso.
 - [ ] Decidere e documentare il packaging/installer; lasciare revisione dei prompt/persona a una fase successiva.

@@ -145,6 +145,25 @@ class DesktopBridgeTests(unittest.TestCase):
                         self.assertEqual(rejection["code"], 125)
                         self.assertFalse(bridge.get_status()["busy"])
 
+    def test_screen_capture_waits_for_the_overlay_to_hide(self):
+        bridge = DesktopBridge()
+        bridge._overlay_seen_at = time.monotonic()
+        threading.Timer(0.05, bridge.acknowledge_overlay_hidden).start()
+
+        with patch("desktop_backend.OVERLAY_SETTLE_SECONDS", 0):
+            bridge.begin_screen_capture()
+
+        self.assertTrue(bridge._overlay_hidden.is_set())
+        self.assertEqual(bridge.poll_events(), [{"type": "capture_starting"}])
+
+    def test_screen_capture_does_not_wait_without_an_overlay(self):
+        bridge = DesktopBridge()
+
+        started = time.monotonic()
+        bridge.begin_screen_capture()
+
+        self.assertLess(time.monotonic() - started, 0.5)
+
     @staticmethod
     def _wait_for_event(bridge, event_type):
         deadline = time.monotonic() + 5

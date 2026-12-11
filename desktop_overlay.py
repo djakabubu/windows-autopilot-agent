@@ -1,52 +1,77 @@
-"""Always-on-top Winzi mascot overlay for Windows.
+﻿"""Winzi desktop overlay for Windows: an antialiased mascot and a speech bubble.
 
-A small Clippy-style companion: the amber mascot floats in the corner and a
-speech bubble above it reports what Winzi is doing and asks for approvals.
-The window never activates itself, so it cannot steal focus from the window
-being automated; while it is only reporting status it also lets mouse clicks
-pass through to the windows underneath.
+The mascot is a per-pixel alpha layered window: it is rendered in software with
+smooth edges and a soft halo, then pushed with UpdateLayeredWindow, so there is
+no colour-key fringe. The speech bubble is an ordinary Tk window that is
+click-through while Winzi only reports progress and accepts clicks only while
+an approval is pending. Neither window activates itself, so focus stays on the
+window being automated.
 
-Run as its own process (``python desktop_overlay.py``). It talks to the local
-desktop server over HTTP: it polls ``/api/overlay-events`` for task events and
-posts approval decisions to ``/api/approval``.
+Runs as its own process (``python desktop_overlay.py``) and talks to the local
+desktop server over HTTP: it polls ``/api/overlay-events``, posts approval
+decisions to ``/api/approval`` and acknowledges a hide for a screen capture via
+``/api/overlay-ack``.
 """
 
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import json
 import math
 import random
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
 from typing import Any, Optional
 
+from computer_control import BITMAPINFO
+
 HOST = "127.0.0.1"
 PORT = 43127
 BASE_URL = f"http://{HOST}:{PORT}"
-POLL_SECONDS = 0.15
+POLL_MS = 150
+FRAME_MS = 70
 SERVER_WAIT_SECONDS = 30
+EDGE_RIGHT = 14
+EDGE_BOTTOM = 52
 
-# Palette shared with the React mascot (ui/src/Mascot.tsx).
-AMBER_LIGHT = "#f4cb70"
-AMBER_MID = "#d99a3b"
-AMBER_DARK = "#b9702f"
-INK = "#332d26"
-BROWN = "#75532f"
-BUBBLE_BG = "#fffdf7"
-BUBBLE_BORDER = "#c9a86a"
-TEXT_DARK = "#362f27"
-TEXT_SOFT = "#5b5146"
-SUCCESS_GREEN = "#5f886f"
-ERROR_RED = "#bd765c"
+MASCOT_SIZE = 120
+BUBBLE_WIDTH = 300
+BUBBLE_PAD = 14
+TAIL_HEIGHT = 12
+HIDE_DELAY_MS = 6000
 
-# Mascot geometry on a 120x120 canvas: the amber blob path from
-# ui/public/winzi.svg sampled along its Bézier curves and scaled by 0.45.
-MASCOT_W = 120
-MASCOT_H = 120
+CREAM = "#fffaf0"
+CREAM_EDGE = "#d9b779"
+TEXT = "#3b2f22"
+TEXT_SOFT = "#6d5d4b"
+CODE_BG = "#f4ead8"
+ACCENT = "#b8742a"
+NEUTRAL_BUTTON = "#efe5d3"
+NEUTRAL_TEXT = "#5a4630"
+SUCCESS = "#5f886f"
+ERROR = "#bd765c"
+RISK_COLORS = {"SAFE": "#5f886f", "CAUTION": "#c9892b", "DANGEROUS": "#b5523b"}
+FONT_TITLE = ("Segoe UI Semibold", 11)
+FONT_BODY = ("Segoe UI", 9)
+FONT_CODE = ("Consolas", 9)
+FONT_BUTTON = ("Segoe UI Semibold", 9)
+
+# Mascot palette (RGB) and geometry on a 120 px canvas, traced from
+# ui/public/winzi.svg (the same amber blob as the React mascot).
+AMBER_TOP = (244, 203, 112)
+AMBER_BOTTOM = (185, 112, 47)
+HIGHLIGHT = (255, 242, 200)
+HALO_INNER = (255, 247, 226)
+HALO_OUTER = (246, 222, 170)
+INK = (51, 45, 38)
+BROWN = (117, 83, 47)
+DOT = (141, 99, 47)
+WHITE = (255, 255, 255)
+SUCCESS_RGB = (95, 136, 111)
+ERROR_RGB = (189, 118, 92)
 BODY_POINTS = [
     (6, 73), (7, 66), (8, 60), (8, 54), (9, 48), (9, 42), (10, 37),
     (11, 31), (13, 26), (17, 22), (19, 18), (22, 14), (26, 11), (30, 8),
@@ -62,15 +87,218 @@ BODY_POINTS = [
     (33, 91), (26, 91), (21, 90), (15, 88), (11, 85), (9, 83), (8, 81),
     (8, 78), (7, 75), (7, 72), (7, 69), (6, 66),
 ]
-EYE_LEFT = (27, 26)
-EYE_RIGHT = (39, 25)
-MOUTH_Y = 37
-# Transparent color key: magenta never appears in the UI, unlike black.
-TRANSPARENT = "#ff00ff"
-TRANSPARENT_RGB = 0xFF00FF
-# Warm gradient halo behind the mascot (concentric ovals, light to dark).
-HALO_COLORS = ["#fbeecd", "#f7e3b8", "#f2d69c", "#eec987", "#e9bc72"]
+EYE_LEFT = (38.0, 30.0)
+EYE_RIGHT = (51.0, 29.0)
+MOUTH_CENTER = (44.0, 40.0)
+BADGE_CENTER = (104.0, 16.0)
+DOTS = [(106.0, 34.0), (111.0, 28.0), (116.0, 34.0)]
 
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+SWP_FLAGS = 0x0001 | 0x0002 | 0x0010 | 0x0020  # NOSIZE | NOMOVE | NOACTIVATE | FRAMECHANGED
+ULW_ALPHA = 0x00000002
+AC_SRC_ALPHA = 0x01
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+class _SIZE(ctypes.Structure):
+    _fields_ = [("cx", wintypes.LONG), ("cy", wintypes.LONG)]
+
+
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_ubyte),
+        ("BlendFlags", ctypes.c_ubyte),
+        ("SourceConstantAlpha", ctypes.c_ubyte),
+        ("AlphaFormat", ctypes.c_ubyte),
+    ]
+
+
+# ------------------------------------------------------------- rasterization
+
+def _blend(buf: bytearray, offset: int, rgb: tuple[int, ...], alpha: float) -> None:
+    """Composite a straight-colour source over premultiplied BGRA pixels."""
+    inv = 1.0 - alpha
+    r, g, b = rgb
+    buf[offset] = min(255, int(b * alpha + buf[offset] * inv))
+    buf[offset + 1] = min(255, int(g * alpha + buf[offset + 1] * inv))
+    buf[offset + 2] = min(255, int(r * alpha + buf[offset + 2] * inv))
+    buf[offset + 3] = min(255, int(255 * alpha + buf[offset + 3] * inv))
+
+
+def _ellipse(buf: bytearray, size: int, cx: float, cy: float, rx: float, ry: float,
+             rgb: tuple[int, ...], alpha: float = 1.0) -> None:
+    x0, x1 = max(0, int(cx - rx - 1)), min(size - 1, int(cx + rx + 1))
+    y0, y1 = max(0, int(cy - ry - 1)), min(size - 1, int(cy + ry + 1))
+    edge = min(rx, ry)
+    for y in range(y0, y1 + 1):
+        for x in range(x0, x1 + 1):
+            dx = (x + 0.5 - cx) / rx
+            dy = (y + 0.5 - cy) / ry
+            coverage = max(0.0, min(1.0, (1.0 - math.hypot(dx, dy)) * edge + 0.5)) * alpha
+            if coverage > 0:
+                _blend(buf, (y * size + x) * 4, rgb, coverage)
+
+
+def _disc(buf: bytearray, size: int, cx: float, cy: float, radius: float,
+          rgb: tuple[int, ...], alpha: float = 1.0) -> None:
+    _ellipse(buf, size, cx, cy, radius, radius, rgb, alpha)
+
+
+def _stroke(buf: bytearray, size: int, points: list[tuple[float, float]], width: float,
+            rgb: tuple[int, ...], alpha: float = 1.0) -> None:
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        steps = max(1, int(math.hypot(x1 - x0, y1 - y0) * 2))
+        for step in range(steps + 1):
+            t = step / steps
+            _disc(buf, size, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, width / 2, rgb, alpha)
+
+
+def _arc(cx: float, cy: float, rx: float, ry: float, start: float, end: float,
+         steps: int = 16) -> list[tuple[float, float]]:
+    points = []
+    for index in range(steps + 1):
+        angle = math.radians(start + (end - start) * index / steps)
+        points.append((cx + rx * math.cos(angle), cy + ry * math.sin(angle)))
+    return points
+
+
+def _lerp(a: tuple[int, ...], b: tuple[int, ...], t: float) -> tuple[int, ...]:
+    return tuple(int(round(x + (y - x) * t)) for x, y in zip(a, b))
+
+
+def _polygon_coverage(points: list[tuple[float, float]], size: int, samples: int = 4) -> list[float]:
+    """Exact-area coverage per pixel using horizontal sub-scanlines."""
+    coverage = [0.0] * (size * size)
+    count = len(points)
+    for row in range(size):
+        for sample in range(samples):
+            y = row + (sample + 0.5) / samples
+            crossings = []
+            for index in range(count):
+                x1, y1 = points[index]
+                x2, y2 = points[(index + 1) % count]
+                if (y1 <= y < y2) or (y2 <= y < y1):
+                    crossings.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+            crossings.sort()
+            for left, right in zip(crossings[0::2], crossings[1::2]):
+                left = max(0.0, left)
+                right = min(float(size), right)
+                pixel = int(left)
+                while pixel < right and pixel < size:
+                    overlap = min(right, pixel + 1) - max(left, pixel)
+                    if overlap > 0:
+                        coverage[row * size + pixel] += overlap / samples
+                    pixel += 1
+    return coverage
+
+
+def _render_base() -> bytearray:
+    """Static mascot: soft halo behind an antialiased amber body."""
+    size = MASCOT_SIZE
+    buf = bytearray(size * size * 4)
+    center, radius = 47.0, 58.0
+    for y in range(size):
+        for x in range(size):
+            distance = math.hypot(x + 0.5 - center, y + 0.5 - center) / radius
+            if distance < 1.0:
+                alpha = (1.0 - distance) ** 1.8 * 0.9
+                _blend(buf, (y * size + x) * 4, _lerp(HALO_INNER, HALO_OUTER, distance), alpha)
+    for index, cov in enumerate(_polygon_coverage(BODY_POINTS, size)):
+        if cov <= 0:
+            continue
+        x, y = index % size, index // size
+        base = _lerp(AMBER_TOP, AMBER_BOTTOM, max(0.0, min(1.0, (y - 4) / 88.0)))
+        glow = math.exp(-((x + 0.5 - 34) ** 2 + (y + 0.5 - 30) ** 2) / (2 * 9.0 ** 2)) * 0.6
+        _blend(buf, index * 4, _lerp(base, HIGHLIGHT, glow), min(1.0, cov))
+    return buf
+
+
+# ------------------------------------------------------------------ win32
+
+class _LayeredWindow:
+    """Pushes premultiplied BGRA frames to a per-pixel alpha window via GDI."""
+
+    def __init__(self) -> None:
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        self._user32.GetDC.restype = ctypes.c_void_p
+        self._user32.GetDC.argtypes = [ctypes.c_void_p]
+        self._user32.UpdateLayeredWindow.restype = wintypes.BOOL
+        self._user32.UpdateLayeredWindow.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_POINT), ctypes.POINTER(_SIZE),
+            ctypes.c_void_p, ctypes.POINTER(_POINT), wintypes.DWORD,
+            ctypes.POINTER(_BLENDFUNCTION), wintypes.DWORD,
+        ]
+        gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+        gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        gdi32.CreateDIBSection.restype = ctypes.c_void_p
+        gdi32.CreateDIBSection.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, wintypes.DWORD,
+        ]
+        gdi32.SelectObject.restype = ctypes.c_void_p
+        gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+        self._screen_dc = self._user32.GetDC(None)
+        self._memory_dc = gdi32.CreateCompatibleDC(self._screen_dc)
+        info = BITMAPINFO()
+        info.bmiHeader.biSize = ctypes.sizeof(info.bmiHeader)
+        info.bmiHeader.biWidth = MASCOT_SIZE
+        info.bmiHeader.biHeight = -MASCOT_SIZE  # top-down rows
+        info.bmiHeader.biPlanes = 1
+        info.bmiHeader.biBitCount = 32
+        info.bmiHeader.biCompression = 0
+        bits = ctypes.c_void_p()
+        bitmap = gdi32.CreateDIBSection(
+            self._memory_dc, ctypes.byref(info), 0, ctypes.byref(bits), None, 0,
+        )
+        if not bitmap or not bits.value:
+            raise OSError("Impossibile creare il buffer del pannello Winzi.")
+        self._bits = bits.value
+        gdi32.SelectObject(self._memory_dc, bitmap)
+
+    def push(self, hwnd: int, x: int, y: int, pixels: bytes) -> bool:
+        ctypes.memmove(self._bits, pixels, len(pixels))
+        destination = _POINT(int(x), int(y))
+        size = _SIZE(MASCOT_SIZE, MASCOT_SIZE)
+        source = _POINT(0, 0)
+        blend = _BLENDFUNCTION(0, 0, 255, AC_SRC_ALPHA)
+        return bool(self._user32.UpdateLayeredWindow(
+            ctypes.c_void_p(hwnd), ctypes.c_void_p(self._screen_dc),
+            ctypes.byref(destination), ctypes.byref(size),
+            ctypes.c_void_p(self._memory_dc), ctypes.byref(source),
+            0, ctypes.byref(blend), ULW_ALPHA,
+        ))
+
+
+def _style_window(hwnd: int, layered: bool, click_through: bool) -> None:
+    """Make a Tk toplevel non-activating and optionally click-through."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    get_long = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
+    set_long = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+    get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    get_long.restype = ctypes.c_ssize_t
+    set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+    set_long.restype = ctypes.c_ssize_t
+    extended = get_long(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+    if layered:
+        extended |= WS_EX_LAYERED
+    if click_through:
+        extended |= WS_EX_TRANSPARENT
+    else:
+        extended &= ~WS_EX_TRANSPARENT
+    set_long(hwnd, GWL_EXSTYLE, extended)
+    user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(-1), 0, 0, 0, 0, SWP_FLAGS)
+
+
+# ---------------------------------------------------------------- server io
 
 def _request_json(path: str, body: Optional[dict[str, Any]] = None) -> Any:
     data = None
@@ -96,386 +324,312 @@ def _server_ready() -> bool:
         return False
 
 
+# ------------------------------------------------------------------ overlay
+
 class WinziOverlay:
-    """Floating mascot plus speech bubble, driven by server events."""
+    """Mascot plus speech bubble, driven by server events."""
 
     def __init__(self) -> None:
-        self._approval: Optional[dict[str, Any]] = None
-        self._hide_after: Optional[str] = None
-        self._drag_offset: Optional[tuple[int, int]] = None
+        self._base = _render_base()
+        self._layer: Optional[_LayeredWindow] = None
         self._state = "idle"
+        self._title = "Winzi"
+        self._detail = ""
+        self._approval: Optional[dict[str, Any]] = None
         self._blink = False
-        self._bob_phase = 0.0
-        self._gaze = (0, 0)
-        self._closing = False
+        self._phase = 0.0
+        self._visible = False
         self._capturing = False
+        self._closing = False
         self._server_seen = False
-
-    # ------------------------------------------------------------------ UI
+        self._hide_job: Optional[str] = None
+        self._drag: Optional[tuple[int, int]] = None
+        self._mascot_x = 0
+        self._mascot_y = 0
+        self._screen_w = 0
+        self._bubble_total = 0
 
     def run(self) -> None:
         import tkinter as tk
 
-        self._tk = tk
-        self._root = tk.Tk()
-        self._root.title("Winzi")
-        self._root.overrideredirect(True)
-        self._root.attributes("-topmost", True)
-        self._root.configure(bg=TRANSPARENT)
+        root = tk.Tk()
+        self._root = root
+        root.withdraw()
+        self._screen_w = root.winfo_screenwidth()
+        self._mascot_x = self._screen_w - MASCOT_SIZE - EDGE_RIGHT
+        self._mascot_y = root.winfo_screenheight() - MASCOT_SIZE - EDGE_BOTTOM
 
-        self._bubble = tk.Frame(
-            self._root,
-            bg="#fdf3df",
-            highlightbackground=BUBBLE_BORDER,
-            highlightthickness=2,
-        )
-        self._bubble.pack(fill="x", padx=6, pady=(6, 0))
+        self._mascot = tk.Toplevel(root)
+        self._mascot.overrideredirect(True)
+        self._mascot.attributes("-topmost", True)
+        self._mascot.geometry(f"{MASCOT_SIZE}x{MASCOT_SIZE}+{self._mascot_x}+{self._mascot_y}")
+        self._mascot.bind("<ButtonPress-1>", self._on_press)
+        self._mascot.bind("<B1-Motion>", self._on_drag)
+        self._mascot.bind("<ButtonRelease-1>", self._on_release)
+        self._mascot.withdraw()
 
-        self._status = tk.Label(
-            self._bubble,
-            text="",
-            bg=BUBBLE_BG,
-            fg=TEXT_DARK,
-            font=("Segoe UI", 11, "bold"),
-            padx=12,
-            pady=6,
-            anchor="w",
-            justify="left",
-            wraplength=280,
-        )
-        self._status.pack(fill="x")
-        self._detail = tk.Label(
-            self._bubble,
-            text="",
-            bg=BUBBLE_BG,
-            fg=TEXT_SOFT,
-            font=("Segoe UI", 9),
-            padx=12,
-            pady=2,
-            anchor="w",
-            justify="left",
-            wraplength=280,
-        )
-        self._detail.pack(fill="x")
-
-        self._approval_frame = tk.Frame(self._bubble, bg=BUBBLE_BG, padx=12, pady=6)
-        self._approval_reason = tk.Label(
-            self._approval_frame,
-            text="",
-            bg=BUBBLE_BG,
-            fg=TEXT_SOFT,
-            font=("Segoe UI", 9),
-            anchor="w",
-            justify="left",
-            wraplength=280,
-        )
-        self._approval_reason.pack(fill="x", pady=(0, 5))
-
-        command_frame = tk.Frame(self._approval_frame, bg=BUBBLE_BG)
-        command_frame.pack(fill="x")
-        self._command = tk.Text(
-            command_frame,
-            height=4,
-            wrap="word",
-            bg="#f4eee5",
-            fg=TEXT_DARK,
-            font=("Consolas", 9),
-            relief="flat",
-            padx=7,
-            pady=6,
-        )
-        self._command.pack(side="left", fill="both", expand=True)
-        command_scroll = tk.Scrollbar(command_frame, command=self._command.yview)
-        command_scroll.pack(side="right", fill="y")
-        self._command.configure(yscrollcommand=command_scroll.set, state="disabled")
-
-        actions = tk.Frame(self._approval_frame, bg=BUBBLE_BG)
-        actions.pack(fill="x", pady=(8, 2))
-        tk.Button(
-            actions,
-            text="Rifiuta",
-            command=lambda: self._decide(False),
-            bg="#eee5d9",
-            fg="#493723",
-            relief="flat",
-            padx=14,
-            pady=7,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side="right", padx=(8, 0))
-        tk.Button(
-            actions,
-            text="Approva",
-            command=lambda: self._decide(True),
-            bg="#8c5c26",
-            fg="white",
-            relief="flat",
-            padx=14,
-            pady=7,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side="right")
-        self._approval_frame.pack_forget()
-
-        # Speech-bubble tail pointing down at the mascot.
-        self._tail = tk.Canvas(self._root, width=36, height=16, bg=TRANSPARENT, highlightthickness=0)
-        self._tail.pack(anchor="e", padx=34, pady=0)
-        self._tail.create_polygon(
-            4, 0, 32, 0, 18, 15,
-            fill=BUBBLE_BG, outline=BUBBLE_BORDER, width=2,
-        )
-        self._tail.create_line(6, 1, 30, 1, fill=BUBBLE_BG, width=3)
-
+        self._bubble = tk.Toplevel(root)
+        self._bubble.overrideredirect(True)
+        self._bubble.attributes("-topmost", True)
         self._canvas = tk.Canvas(
-            self._root,
-            width=MASCOT_W,
-            height=MASCOT_H,
-            bg=TRANSPARENT,
-            highlightthickness=0,
+            self._bubble, width=BUBBLE_WIDTH, height=120,
+            bg=CREAM, highlightthickness=0, bd=0,
         )
-        self._canvas.pack(anchor="e", padx=10, pady=(0, 4))
-        self._draw_mascot()
+        self._canvas.pack()
+        self._canvas.tag_bind("approve", "<ButtonPress-1>", lambda _event: self._decide(True))
+        self._canvas.tag_bind("reject", "<ButtonPress-1>", lambda _event: self._decide(False))
+        self._bubble.withdraw()
 
-        self._root.bind("<Motion>", self._track_gaze)
-        self._canvas.bind("<ButtonPress-1>", self._drag_start)
-        self._canvas.bind("<B1-Motion>", self._drag_move)
-        self._tail.bind("<ButtonPress-1>", self._drag_start)
-        self._tail.bind("<B1-Motion>", self._drag_move)
+        root.after(POLL_MS, self._poll)
+        root.after(FRAME_MS, self._frame)
+        root.after(400, self._schedule_blink)
+        root.mainloop()
 
-        self._root.geometry(self._initial_geometry())
-        self._root.withdraw()
-        self._set_non_activating()
-        self._root.after(120, self._poll_events)
-        self._root.after(400, self._schedule_blink)
-        self._root.after(90, self._animate)
-        self._root.mainloop()
+    # ------------------------------------------------------------ windows
 
-    def _draw_mascot(self) -> None:
+    def _show(self, click_through: bool = True) -> None:
+        if self._capturing:
+            return
+        self._cancel_hide()
+        self._visible = True
+        if self._layer is None:
+            self._layer = _LayeredWindow()
+        self._mascot.deiconify()
+        self._bubble.deiconify()
+        self._root.update_idletasks()
+        _style_window(self._hwnd(self._mascot), layered=True, click_through=False)
+        _style_window(self._hwnd(self._bubble), layered=False, click_through=click_through)
+        self._layout()
+        self._paint_mascot()
+
+    def _hide(self) -> None:
+        self._hide_job = None
+        if self._approval is None:
+            self._visible = False
+            self._mascot.withdraw()
+            self._bubble.withdraw()
+
+    def _hide_later(self) -> None:
+        self._cancel_hide()
+        self._hide_job = self._root.after(HIDE_DELAY_MS, self._hide)
+
+    def _cancel_hide(self) -> None:
+        if self._hide_job is not None:
+            self._root.after_cancel(self._hide_job)
+            self._hide_job = None
+
+    def _hwnd(self, window: Any) -> int:
+        return int(window.wm_frame(), 16)
+
+    def _refresh(self, click_through: bool = True) -> None:
+        self._layout()
+        self._show(click_through)
+
+    def _layout(self) -> None:
+        """Redraw the bubble for the current content and place it above the mascot."""
         canvas = self._canvas
         canvas.delete("all")
-        bob = 0 if self._state == "error" else int(2 * math.sin(self._bob_phase))
-        # Warm gradient halo behind the mascot.
-        cx, cy = 47, 48 + bob
-        for index, color in enumerate(HALO_COLORS):
-            radius = 50 - index * 7
-            canvas.create_oval(
-                cx - radius, cy - radius,
-                cx + radius, cy + radius,
-                fill=color, outline="",
-            )
-        points: list[int] = []
-        for x, y in BODY_POINTS:
-            points.extend([x, y + bob])
+        inner_left = BUBBLE_PAD
+        inner_width = BUBBLE_WIDTH - 2 * BUBBLE_PAD
+        y = BUBBLE_PAD
+        canvas.create_oval(inner_left, y + 5, inner_left + 10, y + 15,
+                           fill=self._status_color(), outline="")
+        title = canvas.create_text(inner_left + 18, y, text=self._title, anchor="nw",
+                                   font=FONT_TITLE, fill=TEXT, width=inner_width - 18)
+        y = self._bottom(title) + 6
+        if self._detail:
+            detail = canvas.create_text(inner_left, y, text=self._detail, anchor="nw",
+                                        font=FONT_BODY, fill=TEXT_SOFT, width=inner_width)
+            y = self._bottom(detail) + 8
+        if self._approval:
+            y = self._draw_approval(inner_left, y, inner_width)
+        body_bottom = y + BUBBLE_PAD - 4
+
+        bubble_x = self._screen_w - BUBBLE_WIDTH - EDGE_RIGHT
+        tail_x = self._mascot_x + MASCOT_SIZE // 2 - bubble_x
+        tail_x = max(24, min(BUBBLE_WIDTH - 24, tail_x))
         canvas.create_polygon(
-            points,
-            fill=AMBER_MID,
-            outline=AMBER_DARK,
-            width=2,
+            tail_x - 12, body_bottom - 2, tail_x + 12, body_bottom - 2, tail_x, body_bottom + TAIL_HEIGHT - 1,
+            fill=CREAM, outline=CREAM_EDGE, width=2, tags="bg",
         )
-        # Soft highlight on the upper-left of the body.
-        canvas.create_oval(18, 25 + bob, 39, 43 + bob, fill=AMBER_LIGHT, outline="")
-        canvas.create_oval(21, 27 + bob, 36, 40 + bob, fill="#f7dc9a", outline="")
+        canvas.create_rectangle(1, 1, BUBBLE_WIDTH - 1, body_bottom, fill=CREAM,
+                                outline=CREAM_EDGE, width=2, tags="bg")
+        canvas.tag_lower("bg")
 
-        gaze_x, gaze_y = self._gaze
-        for cx, cy in (EYE_LEFT, EYE_RIGHT):
+        total = body_bottom + TAIL_HEIGHT
+        self._bubble_total = total
+        canvas.configure(height=total)
+        bubble_y = max(0, self._mascot_y + 4 - total)
+        self._bubble.geometry(f"{BUBBLE_WIDTH}x{total}+{bubble_x}+{bubble_y}")
+
+    def _draw_approval(self, left: int, y: float, width: int) -> float:
+        canvas = self._canvas
+        approval = self._approval or {}
+        reason = str(approval.get("reason") or "")
+        reasons = [f"• {item}" for item in approval.get("reasons") or []]
+        text = "\n".join(part for part in [reason] + reasons if part)
+        if text:
+            item = canvas.create_text(left, y, text=text, anchor="nw", font=FONT_BODY,
+                                      fill=TEXT_SOFT, width=width)
+            y = self._bottom(item) + 10
+        command = self._short(str(approval.get("command") or ""), 420)
+        code = canvas.create_text(left + 10, y + 8, text=command, anchor="nw",
+                                  font=FONT_CODE, fill=TEXT, width=width - 20)
+        box_bottom = self._bottom(code) + 8
+        box = self._rounded(left, y, left + width, box_bottom, 10, fill=CODE_BG, outline="")
+        canvas.tag_lower(box, code)
+        y = box_bottom + 12
+        button_w, button_h = 96, 30
+        right = left + width
+        self._button(right - button_w, y, button_w, button_h, "Approva", ACCENT, "#ffffff", "approve")
+        self._button(right - 2 * button_w - 8, y, button_w, button_h, "Rifiuta",
+                     NEUTRAL_BUTTON, NEUTRAL_TEXT, "reject")
+        return y + button_h
+
+    def _button(self, x: float, y: float, width: int, height: int, label: str,
+                fill: str, text_color: str, tag: str) -> None:
+        self._rounded(x, y, x + width, y + height, height / 2, fill=fill, outline="",
+                      tags=("btn", tag))
+        self._canvas.create_text(x + width / 2, y + height / 2, text=label,
+                                 font=FONT_BUTTON, fill=text_color, tags=("btn", tag))
+
+    def _rounded(self, x0: float, y0: float, x1: float, y1: float, radius: float,
+                 **options: Any) -> int:
+        radius = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+        points = [
+            x0 + radius, y0, x1 - radius, y0, x1, y0, x1, y0 + radius,
+            x1, y1 - radius, x1, y1, x1 - radius, y1, x0 + radius, y1,
+            x0, y1, x0, y1 - radius, x0, y0 + radius, x0, y0,
+        ]
+        return self._canvas.create_polygon(points, smooth=True, splinesteps=12, **options)
+
+    def _bottom(self, item: int) -> float:
+        box = self._canvas.bbox(item)
+        return box[3] if box else 0
+
+    def _status_color(self) -> str:
+        if self._approval:
+            return RISK_COLORS.get(str(self._approval.get("risk")), ACCENT)
+        return {
+            "success": SUCCESS, "error": ERROR, "thinking": ACCENT,
+            "acting": ACCENT, "speaking": ACCENT,
+        }.get(self._state, TEXT_SOFT)
+
+    @staticmethod
+    def _short(text: str, limit: int) -> str:
+        clean = " ".join(text.split())
+        return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
+
+    # ------------------------------------------------------------- mascot
+
+    def _paint_mascot(self) -> None:
+        if not self._visible or self._capturing or self._layer is None:
+            return
+        bob = 0 if self._state == "error" else round(1.5 * math.sin(self._phase))
+        frame = self._compose_frame()
+        self._layer.push(self._hwnd(self._mascot), self._mascot_x, self._mascot_y + bob, frame)
+
+    def _compose_frame(self) -> bytes:
+        size = MASCOT_SIZE
+        buffer = bytearray(self._base)
+        gaze_x, gaze_y = self._gaze()
+        for eye_x, eye_y in (EYE_LEFT, EYE_RIGHT):
             if self._blink:
-                canvas.create_line(cx - 3, cy + bob, cx + 3, cy + bob, fill=INK, width=2)
+                _stroke(buffer, size, [(eye_x - 3, eye_y), (eye_x + 3, eye_y)], 2.0, INK)
             else:
-                canvas.create_oval(
-                    cx - 2 + gaze_x, cy - 3 + bob + gaze_y,
-                    cx + 2 + gaze_x, cy + 3 + bob + gaze_y,
-                    fill=INK, outline="",
-                )
-
+                _ellipse(buffer, size, eye_x + gaze_x, eye_y + gaze_y, 2.4, 3.4, INK)
+                _disc(buffer, size, eye_x + gaze_x + 0.9, eye_y + gaze_y - 1.3, 0.9, WHITE, 0.9)
+        mouth_x, mouth_y = MOUTH_CENTER
         if self._state == "error":
-            canvas.create_line(24, 22 + bob, 30, 24 + bob, fill=BROWN, width=2)
-            canvas.create_line(37, 24 + bob, 43, 22 + bob, fill=BROWN, width=2)
-            canvas.create_arc(
-                29, MOUTH_Y - 3 + bob, 38, MOUTH_Y + 3 + bob,
-                start=200, extent=140, style="arc", fill=INK, width=2,
-            )
+            _stroke(buffer, size, [(24, 22), (30, 24)], 2.0, BROWN)
+            _stroke(buffer, size, [(37, 24), (43, 22)], 2.0, BROWN)
+            _stroke(buffer, size, _arc(mouth_x, mouth_y + 5, 6, 4, 200, 340), 1.8, INK)
         elif self._state in {"thinking", "approval"}:
-            canvas.create_line(24, 22 + bob, 30, 21 + bob, fill=BROWN, width=2)
-            canvas.create_line(37, 21 + bob, 43, 22 + bob, fill=BROWN, width=2)
-            canvas.create_oval(
-                32, MOUTH_Y - 2 + bob, 36, MOUTH_Y + 2 + bob,
-                fill=INK, outline="",
-            )
+            _stroke(buffer, size, [(24, 22), (30, 21)], 2.0, BROWN)
+            _stroke(buffer, size, [(37, 21), (43, 22)], 2.0, BROWN)
+            _ellipse(buffer, size, mouth_x, mouth_y, 1.8, 2.2, INK)
         elif self._state == "speaking":
-            canvas.create_oval(
-                31, MOUTH_Y - 3 + bob, 37, MOUTH_Y + 3 + bob,
-                fill=INK, outline="",
-            )
+            opening = 1.2 + abs(math.sin(self._phase * 3)) * 1.6
+            _ellipse(buffer, size, mouth_x, mouth_y, 2.4, opening, INK)
         else:
-            canvas.create_arc(
-                29, MOUTH_Y - 3 + bob, 38, MOUTH_Y + 3 + bob,
-                start=200, extent=140, style="arc", fill=INK, width=2,
-            )
-
+            _stroke(buffer, size, _arc(mouth_x, mouth_y - 2, 6, 3.5, 20, 160), 1.8, INK)
         if self._state in {"thinking", "approval"}:
-            for index, (cx, cy) in enumerate(((84, 42), (88, 39), (93, 42))):
-                radius = 2 if (int(self._bob_phase) + index) % 3 == 0 else 1
-                canvas.create_oval(
-                    cx - radius, cy - radius + bob,
-                    cx + radius, cy + radius + bob,
-                    fill="#8d632f", outline="",
-                )
-        elif self._state == "success":
-            canvas.create_oval(86, 38, 100, 52, fill=SUCCESS_GREEN, outline="")
-            canvas.create_line(89, 45, 92, 48, fill="white", width=2)
-            canvas.create_line(92, 48, 97, 41, fill="white", width=2)
+            for index, (dot_x, dot_y) in enumerate(DOTS):
+                radius = 2.0 if (int(self._phase) + index) % 3 == 0 else 1.4
+                _disc(buffer, size, dot_x, dot_y, radius, DOT)
+        if self._state == "success":
+            _disc(buffer, size, *BADGE_CENTER, 8, SUCCESS_RGB)
+            _stroke(buffer, size, [(99, 16), (102, 19), (109, 12)], 2.0, WHITE)
         elif self._state == "error":
-            canvas.create_oval(86, 38, 100, 52, fill=ERROR_RED, outline="")
-            canvas.create_line(93, 41, 93, 47, fill="white", width=2)
-            canvas.create_oval(92, 48, 94, 50, fill="white", outline="")
+            _disc(buffer, size, *BADGE_CENTER, 8, ERROR_RGB)
+            _stroke(buffer, size, [(104, 11), (104, 17)], 2.0, WHITE)
+            _disc(buffer, size, 104, 21, 1.1, WHITE)
+        return bytes(buffer)
 
-    # ------------------------------------------------------------- animation
+    def _gaze(self) -> tuple[float, float]:
+        try:
+            pointer_x = self._root.winfo_pointerx()
+            pointer_y = self._root.winfo_pointery()
+        except Exception:
+            return 0.0, 0.0
+        dx = pointer_x - (self._mascot_x + MASCOT_SIZE / 2)
+        dy = pointer_y - (self._mascot_y + 40)
+        return max(-1.6, min(1.6, dx / 120)), max(-1.0, min(1.0, dy / 160))
 
-    def _animate(self) -> None:
+    def _frame(self) -> None:
         if self._closing:
             return
-        self._bob_phase += 0.35
-        if self._state == "thinking":
-            self._bob_phase += 0.25
-        self._draw_mascot()
-        self._root.after(90, self._animate)
+        self._phase += 0.35 + (0.2 if self._state == "thinking" else 0.0)
+        self._paint_mascot()
+        self._root.after(FRAME_MS, self._frame)
 
     def _schedule_blink(self) -> None:
         if self._closing:
             return
         self._blink = True
-        self._draw_mascot()
-        self._root.after(150, self._end_blink)
+        self._root.after(140, self._end_blink)
 
     def _end_blink(self) -> None:
         if self._closing:
             return
         self._blink = False
-        self._draw_mascot()
-        self._root.after(2800 + int(2000 * random.random()), self._schedule_blink)
+        self._root.after(2400 + int(2400 * random.random()), self._schedule_blink)
 
-    def _track_gaze(self, event: Any) -> None:
-        try:
-            pointer_x = self._root.winfo_pointerx()
-            pointer_y = self._root.winfo_pointery()
-            mascot_x = self._root.winfo_x() + MASCOT_W
-            mascot_y = self._root.winfo_y() + self._root.winfo_height() - 40
-            dx = pointer_x - mascot_x
-            dy = pointer_y - mascot_y
-            self._gaze = (
-                max(-2, min(2, int(dx / 120))),
-                max(-1, min(2, int(dy / 160))),
-            )
-        except Exception:
-            pass
+    def _on_press(self, event: Any) -> None:
+        self._drag = (event.x_root - self._mascot_x, event.y_root - self._mascot_y)
 
-    # ------------------------------------------------------------ window bits
-
-    def _initial_geometry(self) -> str:
-        screen_width = self._root.winfo_screenwidth()
-        screen_height = self._root.winfo_screenheight()
-        width = 320
-        height = 330
-        return f"{width}x{height}+{max(0, screen_width - width - 14)}+{max(0, screen_height - height - 52)}"
-
-    def _set_non_activating(self, click_through: bool = True) -> None:
-        self._root.update_idletasks()
-        hwnd = ctypes.c_void_p(self._root.winfo_id())
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-        get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        get_long.restype = ctypes.c_ssize_t
-        set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-        set_long.restype = ctypes.c_ssize_t
-        set_position = user32.SetWindowPos
-        set_position.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint,
-        ]
-        set_position.restype = ctypes.c_int
-
-        style = get_long(hwnd, -20)
-        no_activate = 0x08000000
-        tool_window = 0x00000080
-        layered = 0x00080000
-        transparent = 0x00000020
-        extended_style = style | no_activate | tool_window | layered
-        if click_through:
-            extended_style |= transparent
-        else:
-            extended_style &= ~transparent
-        ctypes.set_last_error(0)
-        if set_long(hwnd, -20, extended_style) == 0:
-            error = ctypes.get_last_error()
-            if error:
-                raise ctypes.WinError(error)
-        set_layered = user32.SetLayeredWindowAttributes
-        set_layered.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_ubyte, ctypes.c_uint]
-        set_layered.restype = ctypes.c_int
-        ctypes.set_last_error(0)
-        # Color-key transparency on magenta: that exact color is see-through,
-        # so the window background disappears over other windows without
-        # punching holes in dark text or outlines.
-        if not set_layered(hwnd, TRANSPARENT_RGB, 0, 0x00000001):
-            error = ctypes.get_last_error()
-            if error:
-                raise ctypes.WinError(error)
-        hwnd_topmost = ctypes.c_void_p(-1)
-        flags = 0x0001 | 0x0002 | 0x0010 | 0x0020
-        ctypes.set_last_error(0)
-        if not set_position(hwnd, hwnd_topmost, 0, 0, 0, 0, flags):
-            error = ctypes.get_last_error()
-            if error:
-                raise ctypes.WinError(error)
-        # Exclude this window from screen capture so screenshots taken by
-        # Winzi do not contain the mascot/bubble. WDA_EXCLUDEFROMCAPTURE
-        # (0x11) needs Windows 10 2004+; fall back to WDA_MONITOR (0x1),
-        # which still hides the window from BitBlt captures on older builds.
-        # Never let this optional hardening crash the overlay.
-        try:
-            set_affinity = user32.SetWindowDisplayAffinity
-            set_affinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-            set_affinity.restype = ctypes.c_int
-            ctypes.set_last_error(0)
-            if not set_affinity(hwnd, 0x00000011):
-                ctypes.set_last_error(0)
-                set_affinity(hwnd, 0x00000001)
-        except Exception:
-            pass
-
-    def _show(self, click_through: bool = True) -> None:
-        if self._capturing:
+    def _on_drag(self, event: Any) -> None:
+        if self._drag is None:
             return
-        if self._hide_after is not None:
-            self._root.after_cancel(self._hide_after)
-            self._hide_after = None
-        self._root.deiconify()
-        self._root.attributes("-topmost", True)
-        self._set_non_activating(click_through=click_through)
+        self._mascot_x = event.x_root - self._drag[0]
+        self._mascot_y = event.y_root - self._drag[1]
+        self._layout()
+        self._paint_mascot()
 
-    def _hide_later(self) -> None:
-        if self._hide_after is not None:
-            self._root.after_cancel(self._hide_after)
-        self._hide_after = self._root.after(6000, self._hide)
+    def _on_release(self, _event: Any) -> None:
+        self._drag = None
 
-    def _hide(self) -> None:
-        if self._approval is None:
-            self._root.withdraw()
-        self._hide_after = None
+    # ----------------------------------------------------------- captures
 
-    def _close(self) -> None:
-        self._closing = True
-        self._root.destroy()
+    def _begin_capture(self) -> None:
+        self._capturing = True
+        self._cancel_hide()
+        self._mascot.withdraw()
+        self._bubble.withdraw()
+        self._root.update()
+        try:
+            _request_json("/api/overlay-ack", {})
+        except (OSError, ValueError, urllib.error.URLError):
+            pass
 
-    # ---------------------------------------------------------------- events
+    def _end_capture(self) -> None:
+        self._capturing = False
+        if self._visible:
+            self._show(click_through=self._approval is None)
 
-    def _poll_events(self) -> None:
+    # ------------------------------------------------------------- events
+
+    def _poll(self) -> None:
         if self._closing:
             return
         try:
@@ -484,7 +638,8 @@ class WinziOverlay:
             events = None
         if events is None:
             if self._server_seen:
-                self._close()
+                self._closing = True
+                self._root.destroy()
                 return
         else:
             self._server_seen = True
@@ -492,158 +647,122 @@ class WinziOverlay:
                 for event in events:
                     if isinstance(event, dict):
                         self._handle_event(event)
-        self._root.after(int(POLL_SECONDS * 1000), self._poll_events)
+        self._root.after(POLL_MS, self._poll)
 
     def _handle_event(self, event: dict[str, Any]) -> None:
-        event_type = event.get("type")
-        if event_type == "capture_starting":
-            # Hide so the mascot/bubble are not captured in the screenshot.
-            self._capturing = True
-            if self._hide_after is not None:
-                self._root.after_cancel(self._hide_after)
-                self._hide_after = None
-            self._root.withdraw()
-            self._root.update_idletasks()
-            time.sleep(0.25)
-        elif event_type == "capture_finished":
-            self._capturing = False
-            if self._approval is None:
-                self._show()
-        elif event_type == "status":
-            status = event.get("status")
-            step = event.get("step")
-            max_steps = event.get("max_steps")
-            progress = f" · passaggio {step}/{max_steps}" if step and max_steps else ""
-            labels = {
-                "thinking": "Sto ragionando" + progress,
-                "acting": "Sto lavorando sul computer" + progress,
-                "success": "Attività completata",
-                "idle": "Attività fermata",
-            }
-            if status in labels:
-                self._state = status
-                self._status.configure(text=labels[status])
-                if status == "thinking":
-                    self._detail.configure(text="")
-                self._show()
-                if status in {"success", "idle"}:
-                    self._hide_later()
-        elif event_type == "message":
+        kind = event.get("type")
+        if kind == "capture_starting":
+            self._begin_capture()
+        elif kind == "capture_finished":
+            self._end_capture()
+        elif kind == "status":
+            self._handle_status(event)
+        elif kind == "message":
             self._state = "speaking"
-            self._detail.configure(text=self._short_text(event.get("text", "")))
-            self._show()
-        elif event_type == "approval":
+            self._title = "Ti spiego"
+            self._detail = self._short(str(event.get("text") or ""), 320)
+            self._refresh()
+        elif kind == "approval":
             self._state = "approval"
             self._approval = event
             risk = str(event.get("risk") or "CAUTION")
-            self._status.configure(text=f"Conferma richiesta · rischio {risk}")
-            reason = str(event.get("reason") or "")
-            reasons = event.get("reasons") or []
-            if reasons:
-                reason += ("\n" if reason else "") + "\n".join(f"• {item}" for item in reasons)
-            self._approval_reason.configure(text=reason)
-            self._command.configure(state="normal")
-            self._command.delete("1.0", "end")
-            self._command.insert("1.0", str(event.get("command") or ""))
-            self._command.configure(state="disabled")
-            self._detail.configure(text="Approva o rifiuta qui: la finestra dell'attività resta sullo sfondo.")
-            self._approval_frame.pack(fill="x")
-            self._show(click_through=False)
-        elif event_type == "approval_decided":
+            self._title = "Serve la tua conferma"
+            self._detail = f"Rischio {risk}: decidi tu prima che proceda."
+            self._refresh(click_through=False)
+        elif kind == "approval_decided":
             if self._approval and self._approval.get("id") == event.get("id"):
+                approved = bool(event.get("approved"))
                 self._approval = None
-                self._approval_frame.pack_forget()
-                self._state = "acting" if event.get("approved") else "error"
-                self._status.configure(
-                    text="Conferma registrata" if event.get("approved") else "Azione rifiutata"
-                )
-                self._show()
-        elif event_type == "command_result":
+                self._state = "acting" if approved else "error"
+                self._title = "Conferma registrata" if approved else "Azione rifiutata"
+                self._detail = ""
+                self._refresh()
+        elif kind == "command_result":
             code = event.get("code", 1)
             self._state = "success" if code == 0 else "error"
-            self._status.configure(
-                text="Azione completata" if code == 0 else
-                "Comando rifiutato" if code == 125 else "Azione non riuscita"
-            )
-            if not self._detail.cget("text"):
-                self._detail.configure(
-                    text=self._short_text(str(event.get("command") or ""))
-                )
-            self._show()
-        elif event_type == "notice":
+            self._title = ("Azione completata" if code == 0
+                           else "Comando rifiutato" if code == 125 else "Azione non riuscita")
+            self._detail = self._short(str(event.get("command") or ""), 200)
+            self._refresh()
+        elif kind == "notice":
             self._state = "speaking"
-            self._status.configure(text="Nota")
-            self._detail.configure(text=self._short_text(event.get("text", "")))
-            self._show()
-        elif event_type == "error":
+            self._title = "Nota"
+            self._detail = self._short(str(event.get("text") or ""), 320)
+            self._refresh()
+        elif kind == "error":
             self._state = "error"
-            self._status.configure(text="Si è verificato un problema")
-            self._detail.configure(text=self._short_text(event.get("text", "")))
-            self._show()
-        elif event_type == "task_finished":
+            self._title = "Si è verificato un problema"
+            self._detail = self._short(str(event.get("text") or ""), 320)
+            self._refresh()
+        elif kind == "task_finished":
             self._approval = None
-            self._approval_frame.pack_forget()
             if self._state not in {"success", "error"}:
                 self._state = "success"
-                self._status.configure(text="Attività terminata")
-            self._show()
+                self._title = "Attività terminata"
+            self._refresh()
+            self._hide_later()
+
+    def _handle_status(self, event: dict[str, Any]) -> None:
+        status = event.get("status")
+        step = event.get("step")
+        max_steps = event.get("max_steps")
+        progress = f" · passaggio {step}/{max_steps}" if step and max_steps else ""
+        labels = {
+            "thinking": "Sto ragionando" + progress,
+            "acting": "Sto lavorando sul computer" + progress,
+            "success": "Attività completata",
+            "idle": "Attività fermata",
+        }
+        if status not in labels:
+            return
+        self._state = str(status)
+        self._title = labels[str(status)]
+        if status == "thinking":
+            self._detail = ""
+        self._refresh()
+        if status in {"success", "idle"}:
             self._hide_later()
 
     def _decide(self, approved: bool) -> None:
         approval = self._approval
         if approval is None:
             return
+        try:
+            result = _request_json(
+                "/api/approval",
+                {"approvalId": str(approval.get("id") or ""), "approved": approved},
+            )
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        if not result.get("ok"):
+            self._detail = str(result.get("error") or "Impossibile inviare la decisione.")
+            self._refresh(click_through=False)
 
-        def send() -> None:
-            try:
-                result = _request_json(
-                    "/api/approval",
-                    {"approvalId": str(approval.get("id") or ""), "approved": approved},
-                )
-            except (OSError, ValueError, urllib.error.URLError) as exc:
-                result = {"ok": False, "error": str(exc)}
-            if not result.get("ok"):
-                self._root.after(
-                    0,
-                    lambda: self._detail.configure(
-                        text=str(result.get("error") or "Impossibile inviare la decisione.")
-                    ),
-                )
 
-        threading.Thread(target=send, name="winzi-overlay-decision", daemon=True).start()
-
-    @staticmethod
-    def _short_text(text: str, limit: int = 320) -> str:
-        clean = " ".join(str(text).split())
-        return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
-
-    def _drag_start(self, event: Any) -> None:
-        self._drag_offset = (
-            event.x_root - self._root.winfo_x(),
-            event.y_root - self._root.winfo_y(),
-        )
-
-    def _drag_move(self, event: Any) -> None:
-        if self._drag_offset is None:
-            return
-        x = event.x_root - self._drag_offset[0]
-        y = event.y_root - self._drag_offset[1]
-        self._root.geometry(f"+{x}+{y}")
+def _set_dpi_awareness() -> None:
+    """Render at physical pixels so the overlay is not bitmap-stretched."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 
 def main() -> int:
     if sys.platform != "win32":
         return 0
     deadline = time.monotonic() + SERVER_WAIT_SECONDS
-    while time.monotonic() < deadline:
-        if _server_ready():
-            break
+    while not _server_ready():
+        if time.monotonic() > deadline:
+            return 0
         time.sleep(0.25)
-    else:
-        return 0
+    _set_dpi_awareness()
     WinziOverlay().run()
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

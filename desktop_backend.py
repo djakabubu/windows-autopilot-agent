@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,12 @@ MODEL_SETTINGS_FILE = Path(
         str(Path.home() / "AppData" / "Local"),
     )
 ) / "WindowsAutopilotAgent" / "settings.json"
+
+# The overlay is hidden before a screenshot; wait (briefly) for its confirmation
+# so it never ends up in the captured image. Skipped when no overlay is running.
+OVERLAY_ALIVE_SECONDS = 2.0
+OVERLAY_HIDE_TIMEOUT = 1.5
+OVERLAY_SETTLE_SECONDS = 0.15
 
 DEFAULT_APPROVAL_LEVELS = ["SAFE", "CAUTION", "DANGEROUS"]
 ALLOWED_LEVELS = {"SAFE", "CAUTION", "DANGEROUS"}
@@ -70,6 +77,8 @@ class DesktopBridge:
     def __init__(self) -> None:
         self._events: queue.Queue[dict[str, Any]] = queue.Queue()
         self._overlay_events: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._overlay_hidden = threading.Event()
+        self._overlay_seen_at = 0.0
         self._lock = threading.Lock()
         self._busy = False
         self._cancel_event: Optional[threading.Event] = None
@@ -133,6 +142,7 @@ class DesktopBridge:
                 return result
 
     def poll_overlay_events(self) -> list[dict[str, Any]]:
+        self._overlay_seen_at = time.monotonic()
         with self._lock:
             overlay_events = self._overlay_events
         if overlay_events is None:
@@ -242,6 +252,21 @@ class DesktopBridge:
         self._events.put(event)
         self._overlay_events.put(event)
 
+    def acknowledge_overlay_hidden(self) -> dict[str, Any]:
+        self._overlay_hidden.set()
+        return {"ok": True}
+
+    def begin_screen_capture(self) -> None:
+        """Hide the overlay and wait for it to confirm before the screenshot."""
+        self._overlay_hidden.clear()
+        self._emit({"type": "capture_starting"})
+        if time.monotonic() - self._overlay_seen_at < OVERLAY_ALIVE_SECONDS:
+            self._overlay_hidden.wait(OVERLAY_HIDE_TIMEOUT)
+            time.sleep(OVERLAY_SETTLE_SECONDS)
+
+    def end_screen_capture(self) -> None:
+        self._emit({"type": "capture_finished"})
+
     def _run_task(
         self,
         prompt: str,
@@ -299,8 +324,12 @@ class DesktopBridge:
                     with self._lock:
                         if self._pending_approval is pending:
                             self._pending_approval = None
-                elif event_type in {"status", "capture_starting", "capture_finished"}:
+                elif event_type == "status":
                     self._emit(event)
+                elif event_type == "capture_starting":
+                    self.begin_screen_capture()
+                elif event_type == "capture_finished":
+                    self.end_screen_capture()
                 elif event_type == "assistant":
                     self._emit({"type": "message", "text": event["message"]})
                 elif event_type == "command_result":
