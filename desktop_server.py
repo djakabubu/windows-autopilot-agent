@@ -138,6 +138,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.server.bridge.get_status())
         elif route == "/api/events":
             self._send_json(200, self.server.bridge.poll_events())
+        elif route == "/api/overlay-events":
+            self._send_json(200, self.server.bridge.poll_overlay_events())
         elif route == "/api/presence":
             self._stream_presence()
         elif route.startswith("/api/screenshot/"):
@@ -344,9 +346,18 @@ def run_server(managed: bool) -> None:
     overlay = None
     if os.name == "nt":
         try:
-            from desktop_overlay import WinziOverlay
+            import subprocess
+            import sys
 
-            overlay = WinziOverlay(server.bridge)
+            overlay = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().parent / "desktop_overlay.py")],
+                cwd=str(Path(__file__).resolve().parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
         except Exception:
             write_error_log("Could not start Winzi status overlay", traceback.format_exc())
     if managed:
@@ -360,5 +371,9 @@ def run_server(managed: bool) -> None:
         server.stopping.set()
         server.server_close()
         if overlay is not None:
-            overlay.close()
+            try:
+                overlay.terminate()
+                overlay.wait(timeout=3)
+            except Exception:
+                pass
         server.bridge.shutdown()

@@ -13,16 +13,15 @@ from desktop_backend import DesktopBridge
 class DesktopBridgeTests(unittest.TestCase):
     def test_overlay_receives_its_own_copy_of_events(self):
         bridge = DesktopBridge()
-        overlay_events = bridge.subscribe_overlay_events()
 
         bridge._emit({"type": "status", "status": "acting"})
 
         self.assertEqual(bridge.poll_events(), [{"type": "status", "status": "acting"}])
         self.assertEqual(
-            overlay_events.get_nowait(),
-            {"type": "status", "status": "acting"},
+            bridge.poll_overlay_events(),
+            [{"type": "status", "status": "acting"}],
         )
-        bridge.unsubscribe_overlay_events(overlay_events)
+        self.assertEqual(bridge.poll_overlay_events(), [])
 
     def test_approval_decision_is_emitted_for_the_main_window(self):
         bridge = DesktopBridge()

@@ -67,7 +67,7 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 
 ## Current Status
 
-- Repository: `djakabubu/windows-autopilot-agent`; branch: `ComputerUse`; ultimo commit: `f697200` (`Add screen capture and input automation for Windows`). Modifiche locali correnti: pannello overlay Winzi topmost, inoltro eventi e aggiornamento README/test.
+- Repository: `djakabubu/windows-autopilot-agent`; branch: `ComputerUse`; ultimo commit: `f697200` (`Add screen capture and input automation for Windows`). Modifiche locali correnti: overlay Winzi con mascotte e fumetto (processo separato via HTTP), inoltro eventi e aggiornamento README/test.
 - Il repository aveva modifiche locali a `plan.md` prima dell'integrazione della GUI; le modifiche preesistenti sono state mantenute e aggiornate in questo piano. La GUI e il frontend sono attualmente modifiche locali non ancora committate.
 - L'applicazione attuale è una CLI Python per Windows. Il ciclo modello/attività, la valutazione del rischio dei comandi, le richieste di conferma e l'esecuzione di processi PowerShell sono implementati in `windows_autopilot.py`.
 - La CLI mantiene `print()` e `input()` tramite un adattatore; il ciclo condiviso ora produce eventi strutturati. Modello e PowerShell girano in un worker quando chiamati dalla GUI, senza bloccare la finestra.
@@ -166,7 +166,8 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 - [x] Applicare le preferenze di approvazione nel motore GUI: livelli selezionati richiedono conferma, livelli deselezionati sono auto-approvati; predefiniti tutti selezionati.
 - [ ] Verificare manualmente launcher nascosto, Edge `--app`, browser di fallback, reload, chiusura e spegnimento del server, oltre ad approvazione/rifiuto, ridimensionamento e animazioni/espressioni sugli eventi veri.
 - [x] Aggiungere visione dello schermo e controllo di mouse/tastiera con azioni dedicate e conferme separate.
-- [x] Aggiungere un pannello Winzi topmost durante le attività, senza sottrarre il focus, con stato, spiegazione recente e conferme interattive.
-- [ ] Verificare manualmente su Windows che il pannello resti visibile sulle finestre aperte dall'agente, non sottragga il focus e permetta di approvare/rifiutare.
+- [x] Aggiungere un overlay Winzi topmost durante le attività, senza sottrarre il focus, con stato, spiegazione recente e conferme interattive.
+- [x] Ridisegnare l'overlay in stile Clippy: mascotte ambrata fluttuante (battito di ciglia, sguardo che segue il puntatore, espressioni per stato) con fumetto sopra la testa; processo separato che comunica via HTTP (`/api/overlay-events`, `/api/approval`).
+- [ ] Verificare manualmente su Windows che l'overlay resti visibile sulle finestre aperte dall'agente, non sottragga il focus e permetta di approvare/rifiutare.
 - [ ] Verificare manualmente click, digitazione e hotkey su finestre reali e con RDP connesso/disconnesso.
 - [ ] Decidere e documentare il packaging/installer; lasciare revisione dei prompt/persona a una fase successiva.

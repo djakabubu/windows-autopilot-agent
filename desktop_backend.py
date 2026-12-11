@@ -69,7 +69,7 @@ class DesktopBridge:
 
     def __init__(self) -> None:
         self._events: queue.Queue[dict[str, Any]] = queue.Queue()
-        self._overlay_events: Optional[queue.Queue[dict[str, Any]]] = None
+        self._overlay_events: queue.Queue[dict[str, Any]] = queue.Queue()
         self._lock = threading.Lock()
         self._busy = False
         self._cancel_event: Optional[threading.Event] = None
@@ -132,20 +132,17 @@ class DesktopBridge:
             except queue.Empty:
                 return result
 
-    def subscribe_overlay_events(self) -> queue.Queue[dict[str, Any]]:
+    def poll_overlay_events(self) -> list[dict[str, Any]]:
         with self._lock:
-            if self._overlay_events is not None:
-                raise RuntimeError("È già collegato un overlay Winzi.")
-            self._overlay_events = queue.Queue()
-            return self._overlay_events
-
-    def unsubscribe_overlay_events(
-        self,
-        events: queue.Queue[dict[str, Any]],
-    ) -> None:
-        with self._lock:
-            if self._overlay_events is events:
-                self._overlay_events = None
+            overlay_events = self._overlay_events
+        if overlay_events is None:
+            return []
+        result: list[dict[str, Any]] = []
+        while True:
+            try:
+                result.append(overlay_events.get_nowait())
+            except queue.Empty:
+                return result
 
     def start_task(self, prompt: str) -> dict[str, Any]:
         request = str(prompt or "").strip()
@@ -243,10 +240,7 @@ class DesktopBridge:
 
     def _emit(self, event: dict[str, Any]) -> None:
         self._events.put(event)
-        with self._lock:
-            overlay_events = self._overlay_events
-        if overlay_events is not None:
-            overlay_events.put(event)
+        self._overlay_events.put(event)
 
     def _run_task(
         self,
@@ -305,7 +299,7 @@ class DesktopBridge:
                     with self._lock:
                         if self._pending_approval is pending:
                             self._pending_approval = None
-                elif event_type == "status":
+                elif event_type in {"status", "capture_starting", "capture_finished"}:
                     self._emit(event)
                 elif event_type == "assistant":
                     self._emit({"type": "message", "text": event["message"]})

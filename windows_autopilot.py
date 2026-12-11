@@ -1979,11 +1979,16 @@ def iter_task_events(
             yield {"type": "status", "status": "acting", "step": step, "max_steps": max_steps}
 
             started = time.monotonic()
+            is_screenshot = action.get("kind") == "screenshot"
+            if is_screenshot:
+                yield {"type": "capture_starting"}
             try:
                 import computer_control
 
                 result = computer_control.execute_computer_action(action)
             except Exception as exc:
+                if is_screenshot:
+                    yield {"type": "capture_finished"}
                 stderr = f"Computer action failed: {exc}"
                 yield {
                     "type": "command_result",
@@ -2002,6 +2007,7 @@ def iter_task_events(
             detail = str(result.get("detail") or "")
 
             if result.get("kind") == "screenshot":
+                yield {"type": "capture_finished"}
                 capture = result["capture"]
                 path = save_screenshot(capture.png)
                 image_url = "data:image/png;base64," + base64.b64encode(
