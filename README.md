@@ -46,6 +46,24 @@ For persistent user-level configuration, set `OPENROUTER_API_KEY` in Windows Env
 - `:autopilot` disables confirmation prompts. Use only when you understand and accept the risk.
 - This tool executes commands on your computer. Review proposed actions, back up important data, and do not treat its risk rules as a substitute for security controls.
 
+## Screen vision and computer control
+
+Besides PowerShell, the agent can see the screen and drive the mouse and keyboard through dedicated actions (`"type": "computer"` in the JSON protocol):
+
+| Kind | Operations | Local risk |
+| --- | --- | --- |
+| `screenshot` | capture all monitors (`monitor: 0`) or one monitor | `SAFE` |
+| `mouse` | `move`, `path`, `click`, `drag`, `scroll` | `SAFE` for `move`/`path`, `CAUTION` otherwise |
+| `keyboard` | `type`, `hotkey` | `CAUTION`; `DANGEROUS` for session-disrupting keys such as Alt+F4, Win+L, Ctrl+Alt+Del, or a bare Enter |
+| `window` | `focus` | `SAFE` |
+
+- Screenshots are captured with GDI (no external dependency), downscaled above 2.5 megapixels, and sent to the model as an image part. If the active model rejects images, the agent drops the image, tells the user, and continues with a textual note instead.
+- Set `AGENT_VISION_MODEL` to use a separate model only when an image is in the conversation.
+- Screenshots are saved to `%LOCALAPPDATA%\WindowsAutopilotAgent\screenshots` (last 40 kept) and shown in the chat.
+- Capture fails while the session is locked or an RDP window is disconnected; the agent retries and reports the reason.
+- Computer-control approvals are configured separately from shell approvals in Settings, with their own `SAFE`/`CAUTION`/`DANGEROUS` checkboxes.
+- The model is instructed to use these actions instead of `SetCursorPos`, `SendKeys`, or `user32.dll` through PowerShell.
+
 ## Options
 
 | Option | Purpose | Default |
@@ -57,7 +75,7 @@ For persistent user-level configuration, set `OPENROUTER_API_KEY` in Windows Env
 | `--ascii-ui` | Use ASCII decorations | Auto in Command Prompt |
 | `--version` | Print version | — |
 
-Configuration environment variables: `OPENROUTER_API_KEY` (required), `OPENROUTER_BASE_URL`, `AGENT_MODEL`, `AGENT_MAX_STEPS`, `AGENT_COMMAND_TIMEOUT`, `AGENT_MAX_OUTPUT`, `AGENT_MAX_CONTEXT_MESSAGES`, `AGENT_MAX_COMMAND`, `AGENT_POWERSHELL`, `AGENT_ASCII_UI`, `AGENT_HTTP_REFERER`, `AGENT_X_TITLE`, and `AGENT_NO_COLOR`.
+Configuration environment variables: `OPENROUTER_API_KEY` (required), `OPENROUTER_BASE_URL`, `AGENT_MODEL`, `AGENT_VISION_MODEL`, `AGENT_MAX_STEPS`, `AGENT_COMMAND_TIMEOUT`, `AGENT_MAX_OUTPUT`, `AGENT_MAX_CONTEXT_MESSAGES`, `AGENT_MAX_COMMAND`, `AGENT_POWERSHELL`, `AGENT_ASCII_UI`, `AGENT_HTTP_REFERER`, `AGENT_X_TITLE`, and `AGENT_NO_COLOR`.
 
 ## Interactive commands
 
@@ -80,7 +98,7 @@ The desktop app uses a locally hosted React + TypeScript frontend in a Microsoft
 
 2. Configure `OPENROUTER_API_KEY` in the Windows user environment, then double-click `run_gui.cmd`. It launches a hidden local Python server and opens the UI in an Edge app window. The launcher installs frontend packages only if needed and builds the UI if its build output is missing.
 
-The desktop app is Windows-only and requires Python 3.9+ and Node.js only when the UI needs to be built. Microsoft Edge is used when installed; otherwise the default browser opens. The server listens only on `127.0.0.1:43127`, requires a local `Host`, and shuts down a few seconds after the last app window closes. For development, run `python .\run_gui.pyw --server` to keep the server alive, then open `http://127.0.0.1:43127/`. The app asks for confirmation for SAFE, CAUTION, and DANGEROUS commands by default. In Settings, users can choose which risk levels require approval; unchecked levels are executed automatically, including DANGEROUS if unchecked. The exact PowerShell text, risk level, and rationale are displayed for commands that require approval. In Settings, the active model can be changed by entering an OpenRouter model identifier or choosing a suggestion; the setting is stored in `%LOCALAPPDATA%\WindowsAutopilotAgent\settings.json` and persists across restarts until changed. Chat transcripts are stored in browser local storage on this device and can be cleared from History. This preview has no installer yet. The CLI remains independently usable without the desktop dependencies.
+The desktop app is Windows-only and requires Python 3.9+ and Node.js only when the UI needs to be built. Microsoft Edge is used when installed; otherwise the default browser opens. The server listens only on `127.0.0.1:43127`, requires a local `Host`, and shuts down a few seconds after the last app window closes. For development, run `python .\run_gui.pyw --server` to keep the server alive, then open `http://127.0.0.1:43127/`. The app asks for confirmation for SAFE, CAUTION, and DANGEROUS commands by default. In Settings, users can choose which risk levels require approval; unchecked levels are executed automatically, including DANGEROUS if unchecked. The same choice exists separately for mouse, keyboard, and screen actions. The exact PowerShell text (or the computer action description), risk level, and rationale are displayed for actions that require approval. In Settings, the active model can be changed by entering an OpenRouter model identifier or choosing a suggestion; the setting is stored in `%LOCALAPPDATA%\WindowsAutopilotAgent\settings.json` and persists across restarts until changed. Chat transcripts are stored in browser local storage on this device and can be cleared from History. This preview has no installer yet. The CLI remains independently usable without the desktop dependencies.
 
 Server errors are recorded in `%LOCALAPPDATA%\WindowsAutopilotAgent\error.log`. Agent activity is recorded locally in `%LOCALAPPDATA%\WindowsAutopilotAgent\activity.log` as JSON Lines: prompts/replies, proposed PowerShell commands, approval decisions, command output and exit codes, plus server errors. Secrets matching the agent's redaction rules are masked; logs rotate at 5 MiB with one backup. The log is for inspection only and is not a replayable `.ps1` script. UI status and event checks run every 2 seconds.
 
@@ -89,7 +107,7 @@ Server errors are recorded in `%LOCALAPPDATA%\WindowsAutopilotAgent\error.log`. 
 Validate the Python engine and run the focused task-event tests with:
 
 ```powershell
-python -m py_compile windows_autopilot.py desktop_backend.py desktop_server.py run_gui.pyw
+python -m py_compile windows_autopilot.py desktop_backend.py desktop_server.py computer_control.py run_gui.pyw
 python -m unittest discover -s tests
 ```
 

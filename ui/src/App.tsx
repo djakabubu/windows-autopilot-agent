@@ -13,6 +13,8 @@ type Message =
       stderr: string;
       code: number;
       duration: number;
+      image?: string;
+      imagePath?: string;
     };
 type NewMessage =
   | { kind: "user" | "assistant" | "error" | "notice"; text: string }
@@ -23,6 +25,8 @@ type NewMessage =
       stderr: string;
       code: number;
       duration: number;
+      image?: string;
+      imagePath?: string;
     };
 
 interface Approval {
@@ -31,6 +35,7 @@ interface Approval {
   reason: string;
   risk: string;
   reasons: string[];
+  kind?: string;
 }
 
 type ActivityStatus = "completed" | "failed" | "not-executed";
@@ -167,17 +172,25 @@ function loadConversations(): SavedConversation[] {
   }
 }
 
-function loadSettings(): { theme: "light" | "dark"; approvalLevels: string[] } {
+function loadSettings(): {
+  theme: "light" | "dark";
+  approvalLevels: string[];
+  computerApprovalLevels: string[];
+} {
+  const levels = ["SAFE", "CAUTION", "DANGEROUS"];
   try {
     const value = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}");
     return {
       theme: value.theme === "dark" ? "dark" : "light",
       approvalLevels: Array.isArray(value.approvalLevels)
-        ? value.approvalLevels.filter((level: string) => ["SAFE", "CAUTION", "DANGEROUS"].includes(level))
-        : ["SAFE", "CAUTION", "DANGEROUS"],
+        ? value.approvalLevels.filter((level: string) => levels.includes(level))
+        : levels,
+      computerApprovalLevels: Array.isArray(value.computerApprovalLevels)
+        ? value.computerApprovalLevels.filter((level: string) => levels.includes(level))
+        : levels,
     };
   } catch {
-    return { theme: "light", approvalLevels: ["SAFE", "CAUTION", "DANGEROUS"] };
+    return { theme: "light", approvalLevels: levels, computerApprovalLevels: levels };
   }
 }
 
@@ -221,6 +234,9 @@ function App() {
   const [readOnly, setReadOnly] = useState(false);
   const [openPanel, setOpenPanel] = useState<"history" | "settings" | null>(null);
   const [approvalLevels, setApprovalLevels] = useState<string[]>(initialSettings.current.approvalLevels);
+  const [computerApprovalLevels, setComputerApprovalLevels] = useState<string[]>(
+    initialSettings.current.computerApprovalLevels,
+  );
   const [settingsReady, setSettingsReady] = useState(false);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [draft, setDraft] = useState("");
@@ -275,7 +291,18 @@ function App() {
         setConnectionMessage(result.error ?? "Impossibile applicare le impostazioni di conferma.");
         return;
       }
-      setSettingsReady(true);
+      void desktopApi
+        .set_computer_approval_levels(initialSettings.current.computerApprovalLevels)
+        .then((computerResult) => {
+          if (!active) return;
+          if (!computerResult.ok) {
+            setConnectionMessage(
+              computerResult.error ?? "Impossibile applicare le conferme di mouse e tastiera.",
+            );
+            return;
+          }
+          setSettingsReady(true);
+        });
     });
     return () => { active = false; };
   }, []);
@@ -322,6 +349,7 @@ function App() {
               reason: event.reason ?? "",
               risk: event.risk ?? "CAUTION",
               reasons: event.reasons ?? [],
+              kind: event.kind ?? "shell",
             };
             setApprovals((current) => [...current, approval]);
             setStateWithVariant("approval");
@@ -333,6 +361,8 @@ function App() {
               stderr: event.stderr ?? "",
               code: event.code ?? 1,
               duration: event.duration ?? 0,
+              image: event.imageUrl ?? event.image,
+              imagePath: event.imagePath,
             });
             setStateWithVariant(event.code === 0 ? "acting" : "error");
           } else if (event.type === "notice" && event.text) {
@@ -376,8 +406,11 @@ function App() {
   }, [connected]);
 
   useEffect(() => {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ theme, approvalLevels }));
-  }, [theme, approvalLevels]);
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ theme, approvalLevels, computerApprovalLevels }),
+    );
+  }, [theme, approvalLevels, computerApprovalLevels]);
 
   useEffect(() => {
     if (messages.length <= 1 && messages[0]?.id === greeting.id) return;
@@ -385,6 +418,7 @@ function App() {
     const title = firstUserMessage?.kind === "user"
       ? firstUserMessage.text.slice(0, 72)
       : "Nuova conversazione";
+    // Screenshots are served from a local endpoint, so only the URL is stored.
     const conversation: SavedConversation = {
       id: activeConversationId,
       title,
@@ -449,6 +483,21 @@ function App() {
       return;
     }
     setApprovalLevels(next);
+  };
+
+  const updateComputerApprovalLevel = async (level: string, checked: boolean) => {
+    const next = checked
+      ? [...new Set([...computerApprovalLevels, level])]
+      : computerApprovalLevels.filter((item) => item !== level);
+    const result = await desktopApi.set_computer_approval_levels(next);
+    if (!result.ok) {
+      addMessage({
+        kind: "error",
+        text: result.error ?? "Impossibile aggiornare le conferme di mouse e tastiera.",
+      });
+      return;
+    }
+    setComputerApprovalLevels(next);
   };
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -634,6 +683,14 @@ function App() {
                       </span>
                     </div>
                     <code className="command-line">{message.command}</code>
+                    {message.image && (
+                      <figure className="screenshot">
+                        <img src={message.image} alt="Screenshot dello schermo catturato da Winzi" />
+                        {message.imagePath && (
+                          <figcaption>Salvato in <code>{message.imagePath}</code></figcaption>
+                        )}
+                      </figure>
+                    )}
                     {message.stdout && <pre>{message.stdout}</pre>}
                     {message.stderr && <pre className="stderr">{message.stderr}</pre>}
                   </>
@@ -776,7 +833,7 @@ function App() {
                   </form>
                 </section>
                 <section className="settings-group approval-settings">
-                  <h3>Richiedi approvazione per</h3>
+                  <h3>Richiedi approvazione per i comandi</h3>
                   {(["SAFE", "CAUTION", "DANGEROUS"] as const).map((level) => (
                     <label className="approval-option" key={level}>
                       <input type="checkbox" checked={approvalLevels.includes(level)} onChange={(event) => void updateApprovalLevel(level, event.target.checked)}                       disabled={busy || !settingsReady} />
@@ -786,6 +843,42 @@ function App() {
                   {approvalLevels.length > 0 && !approvalLevels.includes("DANGEROUS") && <p className="danger-notice" role="alert">I comandi classificati come pericolosi verranno eseguiti senza chiedere conferma.</p>}
                   {approvalLevels.length === 0 && <p className="danger-notice" role="alert">Nessuna conferma: Winzi eseguirà automaticamente tutti i comandi.</p>}
                   {approvalLevels.length > 0 && approvalLevels.length < 3 && approvalLevels.includes("DANGEROUS") && <p className="warning-notice">I livelli non selezionati verranno eseguiti senza chiedere conferma.</p>}
+                </section>
+                <section className="settings-group approval-settings">
+                  <h3>Richiedi approvazione per mouse, tastiera e schermo</h3>
+                  <p className="panel-hint">
+                    Winzi può leggere lo schermo con uno screenshot e controllare mouse e
+                    tastiera. Queste conferme sono separate da quelle dei comandi.
+                  </p>
+                  {(["SAFE", "CAUTION", "DANGEROUS"] as const).map((level) => (
+                    <label className="approval-option" key={`computer-${level}`}>
+                      <input
+                        type="checkbox"
+                        checked={computerApprovalLevels.includes(level)}
+                        onChange={(event) => void updateComputerApprovalLevel(level, event.target.checked)}
+                        disabled={busy || !settingsReady}
+                      />
+                      <span>
+                        <strong>{level === "SAFE" ? "Sicuro" : level === "CAUTION" ? "Attenzione" : "Pericoloso"}</strong>
+                        <small>{level}</small>
+                      </span>
+                    </label>
+                  ))}
+                  {computerApprovalLevels.length > 0 && !computerApprovalLevels.includes("DANGEROUS") && (
+                    <p className="danger-notice" role="alert">
+                      Le azioni pericolose (per esempio Alt+F4 o Win+L) verranno eseguite senza chiedere conferma.
+                    </p>
+                  )}
+                  {computerApprovalLevels.length === 0 && (
+                    <p className="danger-notice" role="alert">
+                      Nessuna conferma: Winzi potrà muovere il mouse, digitare e leggere lo schermo senza chiedere.
+                    </p>
+                  )}
+                  {computerApprovalLevels.length > 0 && computerApprovalLevels.length < 3 && computerApprovalLevels.includes("DANGEROUS") && (
+                    <p className="warning-notice">
+                      I livelli non selezionati verranno eseguiti senza chiedere conferma.
+                    </p>
+                  )}
                 </section>
               </div>
             )}

@@ -112,6 +112,10 @@ class DesktopHTTPServer(ThreadingHTTPServer):
         self.shutdown()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
+        # Browsers routinely drop keep-alive connections (and large screenshot
+        # polls) mid-request; that is not a server fault worth logging.
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            return
         write_error_log(
             f"HTTP request handler failed for {client_address}",
             traceback.format_exc(),
@@ -136,6 +140,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.server.bridge.poll_events())
         elif route == "/api/presence":
             self._stream_presence()
+        elif route.startswith("/api/screenshot/"):
+            self._serve_screenshot(route[len("/api/screenshot/"):])
         elif route.startswith("/api/"):
             self._send_json(404, {"ok": False, "error": "Endpoint non trovato."})
         else:
@@ -170,6 +176,10 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.bridge.new_conversation()
             elif route == "/api/settings/approvals":
                 result = self.server.bridge.set_approval_levels(payload.get("levels"))
+            elif route == "/api/settings/computer-approvals":
+                result = self.server.bridge.set_computer_approval_levels(
+                    payload.get("levels")
+                )
             elif route == "/api/settings/model":
                 result = self.server.bridge.set_model(payload.get("model"))
             else:
@@ -238,6 +248,27 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_screenshot(self, name: str) -> None:
+        """Serve a screenshot captured by the agent from the local folder."""
+        from windows_autopilot import SCREENSHOT_DIR
+
+        safe_name = os.path.basename(unquote(name))
+        if not safe_name.lower().endswith(".png"):
+            self._send_json(404, {"ok": False, "error": "File non trovato."})
+            return
+        target = Path(SCREENSHOT_DIR) / safe_name
+        if not target.is_file():
+            self._send_json(404, {"ok": False, "error": "File non trovato."})
+            return
+        body = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
     def _stream_presence(self) -> None:
         self.server.add_presence()
         self.send_response(200)
@@ -293,6 +324,15 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
 
 def run_server(managed: bool) -> None:
     from desktop_backend import DesktopBridge
+
+    # Screenshots and cursor coordinates must use real pixels, not the
+    # DPI-virtualized values a non-aware process would report.
+    try:
+        import computer_control
+
+        computer_control.ensure_dpi_awareness()
+    except Exception:
+        pass
 
     app_dir = Path(__file__).resolve().parent
     server = DesktopHTTPServer(

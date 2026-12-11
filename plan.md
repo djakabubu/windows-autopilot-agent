@@ -19,6 +19,7 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 - Non riscrivere i prompt del modello/sistema durante l'implementazione iniziale della GUI. Migliorare semplicità e cordialità dei prompt sarà una fase successiva e verificabile separatamente.
 - La GUI iniziale non aggiunge lettura dello schermo, automazione di mouse/tastiera, interazione vocale o nuove capacità del sistema: espone tramite una nuova interfaccia le funzionalità già presenti.
 - Direzione aggiornata: React + TypeScript compilati localmente, serviti da un server Python loopback e mostrati in una finestra Microsoft Edge in modalità app. Il server espone solo operazioni/eventi applicativi; non espone PowerShell direttamente al frontend. Nessuna dipendenza WebView/Electron e nessun nuovo pacchetto Python. La distribuzione con installer resta da verificare.
+- Estensione successiva richiesta dall'utente: Winzi deve poter vedere lo schermo (screenshot inviato al modello) e controllare mouse e tastiera tramite azioni dedicate, con un gruppo di autorizzazioni separato in Impostazioni. Le decisioni concordate sono: screenshot inviato come immagine multimodale, azioni JSON dedicate (`"type": "computer"`), conferme separate dai comandi shell, mouse (move/click/drag/scroll), tastiera (type/hotkey), focus finestra, nessuna conferma extra oltre ai livelli di rischio, screenshot mostrati in chat e salvati su disco.
 
 ## Tasks
 
@@ -51,6 +52,16 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 - [x] Ridurre i controlli API periodici dell'interfaccia a ogni 2 secondi.
 - [x] Aggiungere un pulsante Stop nella chat con annullamento cooperativo della chiamata modello, dell'attesa di approvazione e dell'esecuzione PowerShell.
 - [x] Registrare localmente conversazioni, comandi PowerShell, approvazioni, output/esiti e errori server in JSONL con oscuramento dei segreti e rotazione; nessuno script PowerShell di replay.
+- [x] Aggiungere il modulo `computer_control.py` (solo standard library): cattura GDI con codifica PNG, downscale oltre 2,5 MP, retry quando la sessione è bloccata/RDP disconnesso, mouse (move/path/click/drag/scroll), tastiera (type/hotkey), focus finestra.
+- [x] Estendere il protocollo del modello con azioni `computer` e normalizzazione/validazione locale dei parametri.
+- [x] Aggiungere la classificazione locale delle azioni computer: screenshot/move/path/focus SAFE, click/drag/scroll/type/hotkey CAUTION, hotkey che bloccano o chiudono la sessione (Alt+F4, Win+L, Ctrl+Alt+Del, Enter singolo) DANGEROUS.
+- [x] Inviare lo screenshot al modello come immagine, con fallback testuale se il modello non accetta immagini e supporto `AGENT_VISION_MODEL`.
+- [x] Salvare gli screenshot in `%LOCALAPPDATA%\WindowsAutopilotAgent\screenshots` (ultimi 40) e servirli alla UI tramite `/api/screenshot/<nome>`.
+- [x] Aggiungere in Impostazioni il gruppo separato di conferme per mouse, tastiera e schermo, con endpoint `/api/settings/computer-approvals`.
+- [x] Mostrare lo screenshot nella chat con il percorso del file salvato.
+- [x] Istruire il modello a usare le azioni dedicate invece di `SetCursorPos`/`SendKeys`/`user32.dll` via PowerShell.
+- [x] Aggiungere test automatici per rischio, normalizzazione, flusso screenshot, fallback senza visione e conferme separate.
+- [ ] Verificare manualmente l'uso reale di click, digitazione e hotkey su finestre diverse e con sessione RDP attiva/disconnessa.
 - [ ] Verificare sicurezza, reattività, accessibilità, compatibilità Windows e documentazione.
 - [ ] In una fase successiva, rendere prompt e risposte più cordiali e semplici per chi è alle prime armi.
 
@@ -78,6 +89,7 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 - `run_gui.cmd` usa `launch_gui.vbs` per non lasciare una finestra di comando; il processo Python separato non ha console. Gli errori e le eccezioni non gestite sono scritti in `%LOCALAPPDATA%\WindowsAutopilotAgent\error.log`.
 - Per la richiesta marketing/UI: il titolo del frontend ora è Winzi; chat dell'utente/mascotte renderizzate con GitHub-flavored Markdown tramite ReactMarkdown senza HTML grezzo; favicon SVG della mascotte con viewBox ritagliato al disegno; le scorciatoie Cronologia/Impostazioni occupano l'area superiore della colonna mascotte. Cronologia e preferenze sono salvate nel localStorage del profilo browser. Le conferme sono configurabili per SAFE/CAUTION/DANGEROUS, tutte attive per default; i livelli deselezionati sono auto-approvati con avvisi nella UI. README aggiornato.
 - Validazione di questa modifica: build TypeScript/Vite superata; suite Python completa: 13 test passati; diagnostica dei file modificati senza errori. Non è stata eseguita la verifica visiva/manuale della finestra Edge.
+- Visione e controllo del computer (intervento corrente): nuovo `computer_control.py` con cattura GDI/PNG e input via `SendInput`; il motore accetta azioni `computer` (screenshot, mouse, keyboard, window) con classificazione locale separata e conferme configurabili a parte. Lo screenshot viene inviato al modello come immagine, mostrato in chat e salvato su disco; se il modello non supporta immagini il messaggio viene degradato a testo con avviso. Verificato end-to-end dalla UI: screenshot catturato (1920x1080), descritto correttamente dal modello, visualizzato in chat e salvato; disegno di un 8 con `mouse.path` eseguito dopo approvazione; rifiuto di un comando PowerShell del modello per il mouse e nuova proposta con l'azione dedicata. Durante la prova la cattura è fallita con BitBlt mentre la sessione RDP era disconnessa: aggiunti retry e messaggio esplicativo. Suite Python: 32 test passati; build UI superata.
 - Questo documento registra la direzione concordata, il lavoro integrato finora e le verifiche ancora da fare.
 
 ## Piano di implementazione
@@ -153,4 +165,6 @@ La prima versione è pensata per adulti, anche non tecnici. Il tono visivo deve 
 - [x] Aggiungere selezione del modello LLM dalle impostazioni, con suggerimenti testuali, cambio durante idle e persistenza locale tra riavvii.
 - [x] Applicare le preferenze di approvazione nel motore GUI: livelli selezionati richiedono conferma, livelli deselezionati sono auto-approvati; predefiniti tutti selezionati.
 - [ ] Verificare manualmente launcher nascosto, Edge `--app`, browser di fallback, reload, chiusura e spegnimento del server, oltre ad approvazione/rifiuto, ridimensionamento e animazioni/espressioni sugli eventi veri.
+- [x] Aggiungere visione dello schermo e controllo di mouse/tastiera con azioni dedicate e conferme separate.
+- [ ] Verificare manualmente click, digitazione e hotkey su finestre reali e con RDP connesso/disconnesso.
 - [ ] Decidere e documentare il packaging/installer; lasciare revisione dei prompt/persona a una fase successiva.

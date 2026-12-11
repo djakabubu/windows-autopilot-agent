@@ -22,23 +22,41 @@ MODEL_SETTINGS_FILE = Path(
     )
 ) / "WindowsAutopilotAgent" / "settings.json"
 
+DEFAULT_APPROVAL_LEVELS = ["SAFE", "CAUTION", "DANGEROUS"]
+ALLOWED_LEVELS = {"SAFE", "CAUTION", "DANGEROUS"}
 
-def load_saved_model() -> str:
+
+def _load_settings() -> dict[str, Any]:
     try:
         with MODEL_SETTINGS_FILE.open("r", encoding="utf-8") as settings_file:
-            model = json.load(settings_file).get("model")
-        if isinstance(model, str) and model.strip():
-            return model.strip()
-    except (OSError, ValueError, AttributeError):
-        pass
+            data = json.load(settings_file)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _valid_levels(value: Any) -> Optional[list[str]]:
+    if not isinstance(value, list) or any(
+        not isinstance(level, str) or level not in ALLOWED_LEVELS for level in value
+    ):
+        return None
+    return [level for level in DEFAULT_APPROVAL_LEVELS if level in set(value)]
+
+
+def load_saved_model() -> str:
+    model = _load_settings().get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
     return engine.DEFAULT_MODEL
 
 
 def save_model(model: str) -> bool:
     try:
         MODEL_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = _load_settings()
+        data["model"] = model
         MODEL_SETTINGS_FILE.write_text(
-            json.dumps({"model": model}, ensure_ascii=False, indent=2),
+            json.dumps(data, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         return True
@@ -57,7 +75,8 @@ class DesktopBridge:
         self._pending_approval: Optional[dict[str, Any]] = None
         self._messages = [{"role": "system", "content": engine.build_system_prompt()}]
         self._model = load_saved_model()
-        self._approval_levels = {"SAFE", "CAUTION", "DANGEROUS"}
+        self._approval_levels = set(DEFAULT_APPROVAL_LEVELS)
+        self._computer_approval_levels = set(DEFAULT_APPROVAL_LEVELS)
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
@@ -66,18 +85,28 @@ class DesktopBridge:
                 "busy": self._busy,
                 "model": self._model,
                 "approval_levels": sorted(self._approval_levels),
+                "computer_approval_levels": sorted(self._computer_approval_levels),
+                "vision_model": engine.VISION_MODEL,
             }
 
     def set_approval_levels(self, levels: Any) -> dict[str, Any]:
-        allowed = {"SAFE", "CAUTION", "DANGEROUS"}
-        if not isinstance(levels, list) or any(
-            not isinstance(level, str) or level not in allowed for level in levels
-        ):
+        validated = _valid_levels(levels)
+        if validated is None:
             return {"ok": False, "error": "Selezione dei livelli di conferma non valida."}
         with self._lock:
             if self._busy:
                 return {"ok": False, "error": "Non puoi cambiare le conferme durante un'attività."}
-            self._approval_levels = set(levels)
+            self._approval_levels = set(validated)
+        return {"ok": True}
+
+    def set_computer_approval_levels(self, levels: Any) -> dict[str, Any]:
+        validated = _valid_levels(levels)
+        if validated is None:
+            return {"ok": False, "error": "Selezione dei livelli di conferma non valida."}
+        with self._lock:
+            if self._busy:
+                return {"ok": False, "error": "Non puoi cambiare le conferme durante un'attività."}
+            self._computer_approval_levels = set(validated)
         return {"ok": True}
 
     def set_model(self, model: Any) -> dict[str, Any]:
@@ -121,10 +150,16 @@ class DesktopBridge:
             self._busy = True
             self._cancel_event = threading.Event()
             approval_levels = set(self._approval_levels)
+            computer_approval_levels = set(self._computer_approval_levels)
             self._log_activity("user_request", text=request)
             worker = threading.Thread(
                 target=self._run_task,
-                args=(request, approval_levels, self._cancel_event),
+                args=(
+                    request,
+                    approval_levels,
+                    computer_approval_levels,
+                    self._cancel_event,
+                ),
                 name="windows-agent-task",
                 daemon=True,
             )
@@ -192,6 +227,7 @@ class DesktopBridge:
         self,
         prompt: str,
         approval_levels: set[str],
+        computer_approval_levels: set[str],
         cancel_event: threading.Event,
     ) -> None:
         task = engine.iter_task_events(
@@ -203,6 +239,8 @@ class DesktopBridge:
             show_progress=False,
             hidden_window=True,
             approval_levels=approval_levels,
+            computer_approval_levels=computer_approval_levels,
+            vision_model=engine.VISION_MODEL,
             cancel_event=cancel_event,
         )
         try:
@@ -235,6 +273,7 @@ class DesktopBridge:
                         "reason": event["reason"],
                         "risk": event["level"],
                         "reasons": event["reasons"],
+                        "kind": event.get("kind", "shell"),
                     })
                     approval_event.wait()
                     decision = "yes" if pending["approved"] else "no"
@@ -254,7 +293,14 @@ class DesktopBridge:
                         exit_code=event["code"],
                         duration_seconds=event["duration"],
                     )
-                    self._emit({"type": "command_result", **event})
+                    payload = {"type": "command_result", **event}
+                    image_path = event.get("imagePath")
+                    if image_path:
+                        payload.pop("image", None)
+                        payload["imageUrl"] = (
+                            "/api/screenshot/" + os.path.basename(str(image_path))
+                        )
+                    self._emit(payload)
                 elif event_type == "step_limit":
                     self._emit({
                         "type": "notice",

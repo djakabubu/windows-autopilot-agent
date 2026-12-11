@@ -271,6 +271,9 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .message.result .command-line { max-height: 120px; }
 .message.result pre:not(.command-line) { max-height: 220px; overflow: auto; margin: 9px 0 0; color: var(--ink); font-family: Consolas, "Cascadia Code", monospace; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message.result pre.stderr { color: #a45649; }
+.message.result .screenshot { margin: 10px 0 0; }
+.message.result .screenshot img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 7px; }
+.message.result .screenshot figcaption { margin-top: 6px; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
 
 .working-indicator { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 11px; }
 .spinner { width: 13px; height: 13px; border: 2px solid var(--line); border-top-color: var(--ochre); border-radius: 50%; animation: spin 850ms linear infinite; }

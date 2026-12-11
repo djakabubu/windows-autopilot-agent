@@ -11,6 +11,10 @@ export interface AgentEvent {
   stderr?: string;
   code?: number;
   duration?: number;
+  kind?: string;
+  image?: string;
+  imageUrl?: string;
+  imagePath?: string;
 }
 
 interface OperationResult {
@@ -23,6 +27,8 @@ interface DesktopStatus {
   busy: boolean;
   model: string;
   approval_levels: string[];
+  computer_approval_levels: string[];
+  vision_model: string;
 }
 
 async function request<T>(path: string, body?: object): Promise<T> {
@@ -55,5 +61,7 @@ export const desktopApi = {
     operation("/api/approval", { approvalId, approved }),
   new_conversation: () => operation("/api/conversation", {}),
   set_approval_levels: (levels: string[]) => operation("/api/settings/approvals", { levels }),
+  set_computer_approval_levels: (levels: string[]) =>
+    operation("/api/settings/computer-approvals", { levels }),
   set_model: (model: string) => operation("/api/settings/model", { model }),
 };
