@@ -15,7 +15,7 @@ import time
 import traceback
 import sys
 from typing import Any, Optional
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 APP_NAME = "windows-autopilot-agent"
 HOST = "127.0.0.1"
@@ -136,6 +136,11 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "app": APP_NAME})
         elif route == "/api/status":
             self._send_json(200, self.server.bridge.get_status())
+        elif route == "/api/models":
+            try:
+                self._send_json(200, self._models_payload())
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
         elif route == "/api/events":
             self._send_json(200, self.server.bridge.poll_events())
         elif route == "/api/overlay-events":
@@ -148,6 +153,42 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "Endpoint non trovato."})
         else:
             self._serve_static(route)
+
+    def _models_payload(self) -> dict[str, Any]:
+        params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+
+        def first(name: str, default: str = "") -> str:
+            values = params.get(name)
+            return values[0] if values else default
+
+        def optional_price(name: str) -> Optional[float]:
+            raw = first(name).strip()
+            if not raw:
+                return None
+            try:
+                return float(raw)
+            except ValueError as exc:
+                raise ValueError(f"Valore non valido per {name}.") from exc
+
+        capabilities = []
+        for raw_value in params.get("capability", []):
+            capabilities.extend(
+                part.strip() for part in raw_value.split(",") if part.strip()
+            )
+
+        refresh_value = first("refresh", "0").strip().lower()
+        free_value = first("free", "0").strip().lower()
+        return self.server.bridge.get_models(
+            refresh=refresh_value in {"1", "true", "yes"},
+            query=first("q"),
+            provider=first("provider").strip(),
+            capabilities=capabilities,
+            sort=first("sort", "name").strip(),
+            order=first("order").strip(),
+            max_input_price=optional_price("max_input_price"),
+            max_output_price=optional_price("max_output_price"),
+            free_only=free_value in {"1", "true", "yes"},
+        )
 
     def do_POST(self) -> None:
         if not self._has_local_host():

@@ -12,16 +12,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+import openrouter_models
 import windows_autopilot as engine
 from activity_log import write_activity_log
 
 
-MODEL_SETTINGS_FILE = Path(
-    os.environ.get(
-        "LOCALAPPDATA",
-        str(Path.home() / "AppData" / "Local"),
-    )
-) / "WindowsAutopilotAgent" / "settings.json"
+def _local_app_data() -> Path:
+    return Path(
+        os.environ.get(
+            "LOCALAPPDATA",
+            str(Path.home() / "AppData" / "Local"),
+        )
+    ) / "WindowsAutopilotAgent"
+
+
+MODEL_SETTINGS_FILE = _local_app_data() / "settings.json"
+MODEL_CATALOG_FILE = _local_app_data() / "models_cache.json"
 
 # The overlay is hidden before a screenshot; wait (briefly) for its confirmation
 # so it never ends up in the captured image. Skipped when no overlay is running.
@@ -85,6 +91,7 @@ class DesktopBridge:
         self._pending_approval: Optional[dict[str, Any]] = None
         self._messages = [{"role": "system", "content": engine.build_system_prompt()}]
         self._model = load_saved_model()
+        self._model_catalog = openrouter_models.ModelCatalog(MODEL_CATALOG_FILE)
         self._approval_levels = set(DEFAULT_APPROVAL_LEVELS)
         self._computer_approval_levels = set(DEFAULT_APPROVAL_LEVELS)
 
@@ -132,6 +139,47 @@ class DesktopBridge:
                 return {"ok": False, "error": "Impossibile salvare il modello nelle impostazioni locali."}
             self._model = selected_model
         return {"ok": True}
+
+    def get_models(
+        self,
+        refresh: bool = False,
+        query: str = "",
+        provider: str = "",
+        capabilities: Any = None,
+        sort: str = "name",
+        order: str = "",
+        max_input_price: Any = None,
+        max_output_price: Any = None,
+        free_only: bool = False,
+    ) -> dict[str, Any]:
+        payload = self._model_catalog.get(refresh=bool(refresh))
+        try:
+            models = openrouter_models.filter_models(
+                payload["models"],
+                query=query,
+                provider=provider,
+                capabilities=capabilities,
+                max_input_price=max_input_price,
+                max_output_price=max_output_price,
+                free_only=bool(free_only),
+            )
+            models = openrouter_models.sort_models(models, sort=sort, order=order)
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "models": [],
+                "count": 0,
+                "total": 0,
+                "fetched_at": payload.get("fetched_at"),
+                "source": payload.get("source", "none"),
+                "stale": True,
+                "error": str(exc),
+            }
+        result = dict(payload)
+        result["models"] = models
+        result["count"] = len(models)
+        result["total"] = len(payload.get("models") or [])
+        return result
 
     def poll_events(self) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []

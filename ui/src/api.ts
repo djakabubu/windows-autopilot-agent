@@ -1,3 +1,5 @@
+import type { ModelCatalogResponse } from "./modelCatalog";
+
 export interface AgentEvent {
   type: string;
   status?: string;
@@ -55,6 +57,8 @@ async function operation(path: string, body?: object): Promise<OperationResult> 
 
 export const desktopApi = {
   get_status: () => request<DesktopStatus>("/api/status"),
+  get_models: (refresh = false) =>
+    request<ModelCatalogResponse>(`/api/models${refresh ? "?refresh=1" : ""}`),
   poll_events: () => request<AgentEvent[]>("/api/events"),
   start_task: (prompt: string) => operation("/api/task", { prompt }),
   cancel_task: () => operation("/api/task/cancel", {}),
