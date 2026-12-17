@@ -6,8 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import openrouter_models
 import windows_autopilot as engine
 from desktop_backend import DesktopBridge
+from openrouter_models import normalize_catalog
 
 
 class DesktopBridgeTests(unittest.TestCase):
@@ -72,6 +74,74 @@ class DesktopBridgeTests(unittest.TestCase):
             self.assertFalse(bridge.set_model("openrouter/auto")["ok"])
             self.assertEqual(bridge.get_status()["model"], "openrouter/free")
             save_model.assert_called_once_with("openrouter/free")
+
+    def test_models_catalog_is_fetched_cached_and_filtered(self):
+        sample = normalize_catalog({
+            "data": [
+                {
+                    "id": "anthropic/claude-x",
+                    "name": "Anthropic: Claude X",
+                    "pricing": {"prompt": "0.000003", "completion": "0.000015"},
+                    "context_length": 200000,
+                    "architecture": {"input_modalities": ["text", "image"]},
+                    "supported_parameters": ["tools", "reasoning"],
+                },
+                {
+                    "id": "openai/gpt-free",
+                    "name": "OpenAI: GPT Free",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                    "context_length": 128000,
+                    "architecture": {"input_modalities": ["text"]},
+                    "supported_parameters": ["tools"],
+                },
+            ]
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = Path(directory) / "models_cache.json"
+            with patch("desktop_backend.MODEL_CATALOG_FILE", cache_file), patch(
+                "openrouter_models.fetch_openrouter_catalog", return_value=sample
+            ) as fetch:
+                bridge = DesktopBridge()
+                result = bridge.get_models(
+                    query="claude",
+                    capabilities=["tools", "vision"],
+                    sort="input_price",
+                    order="asc",
+                )
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["source"], "openrouter")
+                self.assertEqual(result["count"], 1)
+                self.assertEqual(result["total"], 2)
+                self.assertEqual([model["id"] for model in result["models"]], ["anthropic/claude-x"])
+                fetch.assert_called_once()
+
+                cached = bridge.get_models(sort="input_price", order="asc")
+                self.assertEqual(cached["source"], "cache")
+                self.assertEqual(cached["count"], 2)
+                self.assertEqual(cached["models"][0]["id"], "openai/gpt-free")
+                fetch.assert_called_once()
+
+                refreshed = bridge.get_models(refresh=True, free_only=True)
+                self.assertEqual(refreshed["source"], "openrouter")
+                self.assertEqual([model["id"] for model in refreshed["models"]], ["openai/gpt-free"])
+                self.assertEqual(fetch.call_count, 2)
+
+                invalid = bridge.get_models(sort="bogus")
+                self.assertFalse(invalid["ok"])
+                self.assertIn("Ordinamento", invalid["error"])
+
+    def test_models_catalog_reports_network_failure_without_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = Path(directory) / "models_cache.json"
+            with patch("desktop_backend.MODEL_CATALOG_FILE", cache_file), patch(
+                "openrouter_models.fetch_openrouter_catalog",
+                side_effect=openrouter_models.ModelCatalogError("rete assente"),
+            ):
+                bridge = DesktopBridge()
+                result = bridge.get_models()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["models"], [])
+        self.assertIn("rete assente", result["error"])
 
     def test_saved_model_is_loaded_on_startup(self):
         with tempfile.TemporaryDirectory() as directory:

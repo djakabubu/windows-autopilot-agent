@@ -101,6 +101,66 @@ class DesktopHTTPServerTests(unittest.TestCase):
         self.assertEqual(payload, {"ok": True})
         self.bridge.set_model.assert_called_once_with("openrouter/free")
 
+    def test_models_endpoint_forwards_query_and_returns_payload(self):
+        payload = {
+            "ok": True,
+            "models": [],
+            "count": 0,
+            "total": 0,
+            "fetched_at": None,
+            "source": "cache",
+            "stale": False,
+            "error": None,
+        }
+        self.bridge.get_models.return_value = payload
+        url = (
+            f"{self.url}/api/models?q=claude&provider=anthropic"
+            "&capability=tools,vision&capability=file"
+            "&sort=input_price&order=desc&max_input_price=2.5"
+            "&max_output_price=10&free=1&refresh=1"
+        )
+        with urlopen(url, timeout=2) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(result, payload)
+        self.bridge.get_models.assert_called_once_with(
+            refresh=True,
+            query="claude",
+            provider="anthropic",
+            capabilities=["tools", "vision", "file"],
+            sort="input_price",
+            order="desc",
+            max_input_price=2.5,
+            max_output_price=10.0,
+            free_only=True,
+        )
+
+    def test_models_endpoint_defaults_to_cached_catalog(self):
+        self.bridge.get_models.return_value = {"ok": True, "models": [], "count": 0}
+        with urlopen(f"{self.url}/api/models", timeout=2) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+        self.assertEqual(result, {"ok": True, "models": [], "count": 0})
+        self.bridge.get_models.assert_called_once_with(
+            refresh=False,
+            query="",
+            provider="",
+            capabilities=[],
+            sort="name",
+            order="",
+            max_input_price=None,
+            max_output_price=None,
+            free_only=False,
+        )
+
+    def test_models_endpoint_rejects_invalid_price(self):
+        with self.assertRaises(HTTPError) as raised:
+            urlopen(f"{self.url}/api/models?max_input_price=abc", timeout=2)
+
+        self.assertEqual(raised.exception.code, 400)
+        self.bridge.get_models.assert_not_called()
+
     def test_cancel_request_is_forwarded_to_the_bridge(self):
         self.bridge.cancel_task.return_value = {"ok": True}
         request = Request(

@@ -1,7 +1,9 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import Mascot from "./Mascot";
 import MarkdownMessage from "./MarkdownMessage";
+import ModelSelector from "./ModelSelector";
 import type { MascotState, MascotVariant } from "./mascotState";
+import type { CatalogModel } from "./modelCatalog";
 import { desktopApi } from "./api";
 type Message =
   | { id: number; kind: "user" | "assistant" | "error" | "notice"; text: string }
@@ -102,14 +104,6 @@ function getActivitySteps(messages: Message[]): ActivityStep[] {
 
 const HISTORY_KEY = "winzi.conversations.v1";
 const SETTINGS_KEY = "winzi.settings.v1";
-const modelSuggestions = [
-  "openrouter/free",
-  "openrouter/auto",
-  "openrouter/auto-code",
-  "openai/GPT-6-Luna",
-  "deepseek/deepseek-v4-flash-0731",
-  "anthropic/claude-haiku-5.5",
-];
 const greeting: Message = { id: 1, kind: "assistant", text: "Ciao, sono Winzi! Cosa vuoi fare?" };
 const suggestedPrompts = [
   {
@@ -249,6 +243,11 @@ function App() {
   const [model, setModel] = useState("");
   const [modelDraft, setModelDraft] = useState("");
   const [modelSaving, setModelSaving] = useState(false);
+  const [modelCatalog, setModelCatalog] = useState<CatalogModel[]>([]);
+  const [modelCatalogLoading, setModelCatalogLoading] = useState(false);
+  const [modelCatalogError, setModelCatalogError] = useState("");
+  const [modelCatalogStale, setModelCatalogStale] = useState(false);
+  const [modelCatalogFetchedAt, setModelCatalogFetchedAt] = useState<string | null>(null);
   const [theme, setTheme] = useState<"light" | "dark">(initialSettings.current.theme);
   const [mascotState, setMascotState] = useState<MascotState>("idle");
   const [welcomeCopy, setWelcomeCopy] = useState(() => getWelcomeCopy("idle"));
@@ -413,6 +412,26 @@ function App() {
       JSON.stringify({ theme, approvalLevels, computerApprovalLevels }),
     );
   }, [theme, approvalLevels, computerApprovalLevels]);
+
+  const loadModelCatalog = async (refresh = false) => {
+    setModelCatalogLoading(true);
+    try {
+      const result = await desktopApi.get_models(refresh);
+      setModelCatalog(result.models);
+      setModelCatalogError(result.error ?? "");
+      setModelCatalogStale(Boolean(result.stale));
+      setModelCatalogFetchedAt(result.fetched_at ?? null);
+    } catch (error) {
+      setModelCatalogError(String(error));
+      setModelCatalogStale(true);
+    } finally {
+      setModelCatalogLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadModelCatalog();
+  }, []);
 
   useEffect(() => {
     if (messages.length <= 1 && messages[0]?.id === greeting.id) return;
@@ -814,24 +833,22 @@ function App() {
                   <p>Stato: {connected ? (configured ? "Collegato" : "Chiave API non configurata") : "Non collegato"}</p>
                   <p>La chiave API si configura nelle variabili d'ambiente di Windows e non viene letta né mostrata qui.</p>
                   <form className="model-settings" onSubmit={(event) => void updateModel(event)}>
-                    <label htmlFor="model-name">Modello attivo</label>
-                    <input
-                      id="model-name"
-                      type="text"
-                      list="model-suggestions"
+                    <ModelSelector
+                      models={modelCatalog}
+                      loading={modelCatalogLoading}
+                      error={modelCatalogError}
+                      stale={modelCatalogStale}
+                      fetchedAt={modelCatalogFetchedAt}
                       value={modelDraft}
-                      onChange={(event) => setModelDraft(event.target.value)}
-                      maxLength={200}
-                      autoComplete="off"
                       disabled={busy || modelSaving}
+                      onSelect={(nextModel) => setModelDraft(nextModel)}
+                      onManualChange={(nextModel) => setModelDraft(nextModel)}
+                      onRefresh={() => void loadModelCatalog(true)}
                     />
-                    <datalist id="model-suggestions">
-                      {modelSuggestions.map((suggestion) => <option key={suggestion} value={suggestion} />)}
-                    </datalist>
                     <button className="quiet-button" type="submit" disabled={busy || modelSaving || !modelDraft.trim() || modelDraft.trim() === model}>
                       {modelSaving ? "Salvataggio…" : "Salva modello"}
                     </button>
-                    <small>Il modello resta salvato su questo dispositivo fino a una nuova modifica.</small>
+                    <small>Il modello scelto dal catalogo OpenRouter resta salvato su questo dispositivo fino a una nuova modifica.</small>
                   </form>
                 </section>
                 <section className="settings-group approval-settings">
