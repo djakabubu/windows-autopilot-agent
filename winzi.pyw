@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,57 @@ def _install_exception_hooks() -> None:
         threading.excepthook = handle_thread_exception
 
 
+_NET_USE_LINE = re.compile(r"^\s*(?:OK\s+)?([A-Za-z]):\s+(\\\\\S+)", re.MULTILINE)
+
+
+def _mapped_drive_path(unc_path: str) -> Optional[str]:
+    """Return a drive-letter path when the share is already mapped with net use."""
+    parts = [part for part in unc_path.lstrip("\\").split("\\") if part]
+    if len(parts) < 2:
+        return None
+    share = "\\\\" + parts[0] + "\\" + parts[1]
+    rest = parts[2:]
+    try:
+        result = subprocess.run(
+            ["net", "use"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for match in _NET_USE_LINE.finditer(result.stdout or ""):
+        letter = match.group(1).upper()
+        remote = match.group(2).rstrip("\\")
+        if remote.lower() == share.lower():
+            return letter + ":\\" + "\\".join(rest)
+    return None
+
+
+def _npm_command_line(command: list[str], cwd: Path) -> tuple[str, Optional[str]]:
+    """Return the command line and working directory to use for npm.
+
+    cmd.exe cannot start in a UNC path (``\\\\server\\share``): it silently
+    falls back to ``C:\\Windows``, where ``npm ci`` then fails because no
+    package-lock.json exists. An existing drive mapping is reused, otherwise
+    ``pushd`` maps the share to a temporary drive and changes into it.
+
+    Reusing the existing mapping matters: a second drive letter for the same
+    share makes Vite mix paths (root on ``Y:``, index.html on ``Z:``) and the
+    build fails with an absolute "fileName" error.
+    """
+    command_line = subprocess.list2cmdline(command)
+    cwd_text = str(cwd)
+    if cwd_text.startswith("\\\\"):
+        mapped = _mapped_drive_path(cwd_text)
+        if mapped:
+            return command_line, mapped
+        return f'pushd "{cwd_text}" && {command_line}', None
+    return command_line, cwd_text
+
+
 def _run_frontend_build(app_dir: Path) -> bool:
     ui_dir = app_dir / "ui"
     dist_index = ui_dir / "dist" / "index.html"
@@ -71,10 +123,11 @@ def _run_frontend_build(app_dir: Path) -> bool:
     commands.append([npm, "run", "build"])
 
     for command in commands:
+        command_line, working_dir = _npm_command_line(command, ui_dir)
         try:
             result = subprocess.run(
-                subprocess.list2cmdline(command),
-                cwd=ui_dir,
+                command_line,
+                cwd=working_dir,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -91,11 +144,14 @@ def _run_frontend_build(app_dir: Path) -> bool:
         if result.returncode:
             write_error_log(
                 f"Frontend build failed (exit code {result.returncode})",
-                f"Command: {subprocess.list2cmdline(command)}\n\n"
+                f"Command: {command_line}\n"
+                f"Working directory: {working_dir or '(current directory)'}\n\n"
                 f"{result.stdout}\n{result.stderr}",
             )
             _show_error(
                 "La build dell'interfaccia non è riuscita.\n"
+                "Se il progetto è su una cartella di rete, avvialo da una sola "
+                "unità mappata (es. Z:) oppure copialo su disco locale.\n"
                 f"Controlla il log: {desktop_server_log_path()}"
             )
             return False
