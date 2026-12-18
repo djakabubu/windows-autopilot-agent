@@ -1,11 +1,13 @@
 ﻿"""Winzi desktop overlay for Windows: an antialiased mascot and a speech bubble.
 
 The mascot is a per-pixel alpha layered window: it is rendered in software with
-smooth edges and a soft halo, then pushed with UpdateLayeredWindow, so there is
-no colour-key fringe. The speech bubble is an ordinary Tk window that is
-click-through while Winzi only reports progress and accepts clicks only while
-an approval is pending. Neither window activates itself, so focus stays on the
-window being automated.
+smooth edges and a soft halo at the physical DPI resolution, then pushed with
+UpdateLayeredWindow, so there is no colour-key fringe. The speech bubble is a
+Tk window that is click-through while Winzi only reports progress and accepts
+clicks only while an approval is pending. The bubble follows the mascot,
+flips above or below it when near a screen edge and stays inside the monitor's
+work area. Neither window activates itself, so focus stays on the window being
+automated.
 
 Runs as its own process (``python desktop_overlay.py``) and talks to the local
 desktop server over HTTP: it polls ``/api/overlay-events``, posts approval
@@ -24,7 +26,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from computer_control import BITMAPINFO
 
@@ -32,16 +34,29 @@ HOST = "127.0.0.1"
 PORT = 43127
 BASE_URL = f"http://{HOST}:{PORT}"
 POLL_MS = 150
-FRAME_MS = 70
+FRAME_MS = 33  # ~30 fps: smooth motion without wasting CPU on a tiny overlay
 SERVER_WAIT_SECONDS = 30
 EDGE_RIGHT = 14
-EDGE_BOTTOM = 52
+EDGE_BOTTOM = 12  # gap from the monitor work area, not the raw screen edge
 
 MASCOT_SIZE = 120
+# Visual body bounds inside the 120 px canvas, used to point the bubble tail
+# at the actual mascot rather than at transparent sprite padding.
+MASCOT_CENTER_X = 47.0
+MASCOT_TOP = 4.0
+MASCOT_BOTTOM = 91.0
 BUBBLE_WIDTH = 300
 BUBBLE_PAD = 14
+BUBBLE_RADIUS = 10
+BUBBLE_MARGIN = 6
+BUBBLE_TAIL_GAP = 2
 TAIL_HEIGHT = 12
+TAIL_HALF_WIDTH = 12
+TAIL_INSET = 24
 HIDE_DELAY_MS = 6000
+TRANSITION_SECONDS = 0.18
+BLINK_CLOSE_SECONDS = 0.07
+BLINK_OPEN_SECONDS = 0.09
 
 CREAM = "#fffaf0"
 CREAM_EDGE = "#d9b779"
@@ -54,15 +69,20 @@ NEUTRAL_TEXT = "#5a4630"
 SUCCESS = "#5f886f"
 ERROR = "#bd765c"
 RISK_COLORS = {"SAFE": "#5f886f", "CAUTION": "#c9892b", "DANGEROUS": "#b5523b"}
-FONT_TITLE = ("Segoe UI Semibold", 11)
-FONT_BODY = ("Segoe UI", 9)
-FONT_CODE = ("Consolas", 9)
-FONT_BUTTON = ("Segoe UI Semibold", 9)
+TRANSPARENT_KEY = "#010203"
+# Pixel font sizes at 96 DPI (11 pt title and 9 pt body/code/button).
+FONT_PIXELS = {
+    "title": ("Segoe UI Semibold", 15),
+    "body": ("Segoe UI", 12),
+    "code": ("Consolas", 12),
+    "button": ("Segoe UI Semibold", 12),
+}
 
 # Mascot palette (RGB) and geometry on a 120 px canvas, traced from
 # ui/public/winzi.svg (the same amber blob as the React mascot).
 AMBER_TOP = (244, 203, 112)
 AMBER_BOTTOM = (185, 112, 47)
+AMBER_EDGE = (156, 94, 40)
 HIGHLIGHT = (255, 242, 200)
 HALO_INNER = (255, 247, 226)
 HALO_OUTER = (246, 222, 170)
@@ -87,11 +107,29 @@ BODY_POINTS = [
     (33, 91), (26, 91), (21, 90), (15, 88), (11, 85), (9, 83), (8, 81),
     (8, 78), (7, 75), (7, 72), (7, 69), (6, 66),
 ]
+# Face geometry in 120 px design coordinates. Eyes and brows are mirrored
+# around the same vertical axis, FACE_CENTER_X = 44.5.
+FACE_CENTER_X = 44.5
 EYE_LEFT = (38.0, 30.0)
-EYE_RIGHT = (51.0, 29.0)
-MOUTH_CENTER = (44.0, 40.0)
+EYE_RIGHT = (51.0, 30.0)
+MOUTH_CENTER = (44.5, 40.0)
 BADGE_CENTER = (104.0, 16.0)
 DOTS = [(106.0, 34.0), (111.0, 28.0), (116.0, 34.0)]
+BROW_PATHS = {
+    "error": [
+        [(33.8, 23.6), (42.0, 25.2)],
+        [(47.0, 25.2), (55.2, 23.6)],
+    ],
+    "raised": [
+        [(33.8, 24.4), (42.0, 22.8)],
+        [(47.0, 22.8), (55.2, 24.4)],
+    ],
+}
+BROWS_BY_STATE = {
+    "error": BROW_PATHS["error"],
+    "thinking": BROW_PATHS["raised"],
+    "approval": BROW_PATHS["raised"],
+}
 
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x00000020
@@ -124,26 +162,37 @@ class _BLENDFUNCTION(ctypes.Structure):
 
 def _blend(buf: bytearray, offset: int, rgb: tuple[int, ...], alpha: float) -> None:
     """Composite a straight-colour source over premultiplied BGRA pixels."""
+    if alpha <= 0.0:
+        return
+    alpha = min(1.0, alpha)
     inv = 1.0 - alpha
     r, g, b = rgb
-    buf[offset] = min(255, int(b * alpha + buf[offset] * inv))
-    buf[offset + 1] = min(255, int(g * alpha + buf[offset + 1] * inv))
-    buf[offset + 2] = min(255, int(r * alpha + buf[offset + 2] * inv))
-    buf[offset + 3] = min(255, int(255 * alpha + buf[offset + 3] * inv))
+    buf[offset] = min(255, int(round(b * alpha + buf[offset] * inv)))
+    buf[offset + 1] = min(255, int(round(g * alpha + buf[offset + 1] * inv)))
+    buf[offset + 2] = min(255, int(round(r * alpha + buf[offset + 2] * inv)))
+    buf[offset + 3] = min(255, int(round(255 * alpha + buf[offset + 3] * inv)))
 
 
 def _ellipse(buf: bytearray, size: int, cx: float, cy: float, rx: float, ry: float,
              rgb: tuple[int, ...], alpha: float = 1.0) -> None:
-    x0, x1 = max(0, int(cx - rx - 1)), min(size - 1, int(cx + rx + 1))
-    y0, y1 = max(0, int(cy - ry - 1)), min(size - 1, int(cy + ry + 1))
+    """Analytically antialiased filled ellipse at physical pixel coordinates."""
+    if rx <= 0 or ry <= 0 or alpha <= 0:
+        return
+    x0 = max(0, int(math.floor(cx - rx - 1)))
+    x1 = min(size - 1, int(math.ceil(cx + rx + 1)))
+    y0 = max(0, int(math.floor(cy - ry - 1)))
+    y1 = min(size - 1, int(math.ceil(cy + ry + 1)))
     edge = min(rx, ry)
     for y in range(y0, y1 + 1):
+        py = y + 0.5 - cy
         for x in range(x0, x1 + 1):
-            dx = (x + 0.5 - cx) / rx
-            dy = (y + 0.5 - cy) / ry
-            coverage = max(0.0, min(1.0, (1.0 - math.hypot(dx, dy)) * edge + 0.5)) * alpha
+            px = x + 0.5 - cx
+            norm = math.hypot(px / rx, py / ry)
+            # Approximate pixel distance to the ellipse boundary.
+            distance = (norm - 1.0) * edge
+            coverage = max(0.0, min(1.0, 0.5 - distance))
             if coverage > 0:
-                _blend(buf, (y * size + x) * 4, rgb, coverage)
+                _blend(buf, (y * size + x) * 4, rgb, coverage * alpha)
 
 
 def _disc(buf: bytearray, size: int, cx: float, cy: float, radius: float,
@@ -153,15 +202,44 @@ def _disc(buf: bytearray, size: int, cx: float, cy: float, radius: float,
 
 def _stroke(buf: bytearray, size: int, points: list[tuple[float, float]], width: float,
             rgb: tuple[int, ...], alpha: float = 1.0) -> None:
+    """Draw a round-capped polyline with one coverage pass (no overdraw buildup)."""
+    if alpha <= 0 or width <= 0 or not points:
+        return
+    half = width / 2.0
+    coverage: dict[int, float] = {}
+    if len(points) == 1:
+        cx, cy = points[0]
+        _disc(buf, size, cx, cy, half, rgb, alpha)
+        return
     for (x0, y0), (x1, y1) in zip(points, points[1:]):
-        steps = max(1, int(math.hypot(x1 - x0, y1 - y0) * 2))
-        for step in range(steps + 1):
-            t = step / steps
-            _disc(buf, size, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, width / 2, rgb, alpha)
+        dx, dy = x1 - x0, y1 - y0
+        length_sq = dx * dx + dy * dy
+        xmin = max(0, int(math.floor(min(x0, x1) - half - 1)))
+        xmax = min(size - 1, int(math.ceil(max(x0, x1) + half + 1)))
+        ymin = max(0, int(math.floor(min(y0, y1) - half - 1)))
+        ymax = min(size - 1, int(math.ceil(max(y0, y1) + half + 1)))
+        for y in range(ymin, ymax + 1):
+            py = y + 0.5
+            for x in range(xmin, xmax + 1):
+                px = x + 0.5
+                if length_sq == 0:
+                    t = 0.0
+                else:
+                    t = ((px - x0) * dx + (py - y0) * dy) / length_sq
+                    t = max(0.0, min(1.0, t))
+                ex = px - (x0 + t * dx)
+                ey = py - (y0 + t * dy)
+                cov = max(0.0, min(1.0, half - math.hypot(ex, ey) + 0.5))
+                if cov > 0:
+                    index = y * size + x
+                    if cov > coverage.get(index, 0.0):
+                        coverage[index] = cov
+    for index, cov in coverage.items():
+        _blend(buf, index * 4, rgb, cov * alpha)
 
 
 def _arc(cx: float, cy: float, rx: float, ry: float, start: float, end: float,
-         steps: int = 16) -> list[tuple[float, float]]:
+         steps: int = 20) -> list[tuple[float, float]]:
     points = []
     for index in range(steps + 1):
         angle = math.radians(start + (end - start) * index / steps)
@@ -173,51 +251,269 @@ def _lerp(a: tuple[int, ...], b: tuple[int, ...], t: float) -> tuple[int, ...]:
     return tuple(int(round(x + (y - x) * t)) for x, y in zip(a, b))
 
 
-def _polygon_coverage(points: list[tuple[float, float]], size: int, samples: int = 4) -> list[float]:
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def _smooth_closed_path(
+    points: list[tuple[float, float]], subdivisions: int = 3,
+) -> list[tuple[float, float]]:
+    """Catmull-Rom interpolation keeps the traced silhouette organic at high DPI."""
+    count = len(points)
+    if count < 4 or subdivisions < 1:
+        return list(points)
+    smoothed: list[tuple[float, float]] = []
+    for index in range(count):
+        p0 = points[(index - 1) % count]
+        p1 = points[index]
+        p2 = points[(index + 1) % count]
+        p3 = points[(index + 2) % count]
+        for step in range(subdivisions):
+            t = step / subdivisions
+            t2 = t * t
+            t3 = t2 * t
+            x = 0.5 * (
+                2 * p1[0]
+                + (-p0[0] + p2[0]) * t
+                + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+                + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3
+            )
+            y = 0.5 * (
+                2 * p1[1]
+                + (-p0[1] + p2[1]) * t
+                + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+                + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3
+            )
+            smoothed.append((x, y))
+    return smoothed
+
+
+BODY_PATH = _smooth_closed_path(BODY_POINTS)
+
+
+def _polygon_coverage(
+    points: list[tuple[float, float]], size: int, samples: int = 8,
+) -> list[float]:
     """Exact-area coverage per pixel using horizontal sub-scanlines."""
     coverage = [0.0] * (size * size)
     count = len(points)
+    edges: list[tuple[float, float, float, float]] = []
+    for index in range(count):
+        x1, y1 = points[index]
+        x2, y2 = points[(index + 1) % count]
+        if y1 == y2:
+            continue
+        if y1 < y2:
+            edges.append((y1, y2, x1, (x2 - x1) / (y2 - y1)))
+        else:
+            edges.append((y2, y1, x2, (x1 - x2) / (y1 - y2)))
+    step = 1.0 / samples
     for row in range(size):
+        row_base = row * size
         for sample in range(samples):
-            y = row + (sample + 0.5) / samples
-            crossings = []
-            for index in range(count):
-                x1, y1 = points[index]
-                x2, y2 = points[(index + 1) % count]
-                if (y1 <= y < y2) or (y2 <= y < y1):
-                    crossings.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+            y = row + (sample + 0.5) * step
+            crossings = [
+                x_at_ymin + (y - ymin) * slope
+                for ymin, ymax, x_at_ymin, slope in edges
+                if ymin <= y < ymax
+            ]
             crossings.sort()
             for left, right in zip(crossings[0::2], crossings[1::2]):
                 left = max(0.0, left)
                 right = min(float(size), right)
+                if right <= left:
+                    continue
                 pixel = int(left)
                 while pixel < right and pixel < size:
                     overlap = min(right, pixel + 1) - max(left, pixel)
                     if overlap > 0:
-                        coverage[row * size + pixel] += overlap / samples
+                        coverage[row_base + pixel] += overlap * step
                     pixel += 1
     return coverage
 
 
-def _render_base() -> bytearray:
-    """Static mascot: soft halo behind an antialiased amber body."""
-    size = MASCOT_SIZE
+def _render_base(scale: float = 1.0, size: int | None = None) -> bytearray:
+    """Static mascot at physical resolution: soft halo, amber body and rim."""
+    if size is None:
+        size = max(1, int(round(MASCOT_SIZE * scale)))
+    unit = size / MASCOT_SIZE
     buf = bytearray(size * size * 4)
-    center, radius = 47.0, 58.0
+
+    # Halo: one smooth radial glow behind the curl (alpha-premultiplied).
+    center_x, center_y = 47.0 * unit, 48.0 * unit
+    radius = 58.0 * unit
+    inner_r, inner_g, inner_b = HALO_INNER
+    outer_r, outer_g, outer_b = HALO_OUTER
+    radius_sq = radius * radius
     for y in range(size):
-        for x in range(size):
-            distance = math.hypot(x + 0.5 - center, y + 0.5 - center) / radius
-            if distance < 1.0:
-                alpha = (1.0 - distance) ** 1.8 * 0.9
-                _blend(buf, (y * size + x) * 4, _lerp(HALO_INNER, HALO_OUTER, distance), alpha)
-    for index, cov in enumerate(_polygon_coverage(BODY_POINTS, size)):
-        if cov <= 0:
+        py = y + 0.5 - center_y
+        if abs(py) >= radius:
+            continue
+        half_span = math.sqrt(radius_sq - py * py)
+        x0 = max(0, int(math.ceil(center_x - half_span - 0.5)))
+        x1 = min(size - 1, int(math.floor(center_x + half_span - 0.5)))
+        row_base = y * size * 4
+        for x in range(x0, x1 + 1):
+            px = x + 0.5 - center_x
+            distance = math.hypot(px, py) / radius
+            if distance >= 1.0:
+                continue
+            alpha = (1.0 - distance) ** 1.8 * 0.9
+            if alpha <= 0.002:
+                continue
+            offset = row_base + x * 4
+            buf[offset] = int(round((outer_b + (inner_b - outer_b) * (1.0 - distance)) * alpha))
+            buf[offset + 1] = int(round((outer_g + (inner_g - outer_g) * (1.0 - distance)) * alpha))
+            buf[offset + 2] = int(round((outer_r + (inner_r - outer_r) * (1.0 - distance)) * alpha))
+            buf[offset + 3] = int(round(255 * alpha))
+
+    # Body: vertical amber gradient, warm highlight and crisp AA silhouette.
+    scaled_points = [(x * unit, y * unit) for x, y in BODY_PATH]
+    top_r, top_g, top_b = AMBER_TOP
+    bottom_r, bottom_g, bottom_b = AMBER_BOTTOM
+    high_r, high_g, high_b = HIGHLIGHT
+    highlight_x, highlight_y = 34.0 * unit, 30.0 * unit
+    sigma_sq = 2.0 * (9.0 * unit) ** 2
+    samples = 8 if size <= 200 else 4
+    for index, cov in enumerate(_polygon_coverage(scaled_points, size, samples)):
+        if cov <= 0.0:
             continue
         x, y = index % size, index // size
-        base = _lerp(AMBER_TOP, AMBER_BOTTOM, max(0.0, min(1.0, (y - 4) / 88.0)))
-        glow = math.exp(-((x + 0.5 - 34) ** 2 + (y + 0.5 - 30) ** 2) / (2 * 9.0 ** 2)) * 0.6
-        _blend(buf, index * 4, _lerp(base, HIGHLIGHT, glow), min(1.0, cov))
+        height_t = _clamp(((y + 0.5) / unit - 4.0) / 88.0, 0.0, 1.0)
+        base_r = top_r + (bottom_r - top_r) * height_t
+        base_g = top_g + (bottom_g - top_g) * height_t
+        base_b = top_b + (bottom_b - top_b) * height_t
+        glow = math.exp(
+            -(((x + 0.5) - highlight_x) ** 2 + ((y + 0.5) - highlight_y) ** 2) / sigma_sq
+        ) * 0.6
+        color_r = base_r + (high_r - base_r) * glow
+        color_g = base_g + (high_g - base_g) * glow
+        color_b = base_b + (high_b - base_b) * glow
+        if cov < 1.0:
+            inv = 1.0 - cov
+            offset = index * 4
+            color_b = color_b * cov + buf[offset] * inv
+            color_g = color_g * cov + buf[offset + 1] * inv
+            color_r = color_r * cov + buf[offset + 2] * inv
+            buf[offset + 3] = int(round(255 * cov + buf[offset + 3] * inv))
+        else:
+            offset = index * 4
+            buf[offset + 3] = 255
+        buf[offset] = min(255, int(round(color_b)))
+        buf[offset + 1] = min(255, int(round(color_g)))
+        buf[offset + 2] = min(255, int(round(color_r)))
+
+    # Subtle warm rim keeps the silhouette crisp against the halo.
+    _stroke(
+        buf,
+        size,
+        scaled_points + [scaled_points[0]],
+        max(1.0, 1.4 * unit),
+        AMBER_EDGE,
+        0.22,
+    )
     return buf
+
+
+class MascotRenderer:
+    """Renders the Topmost mascot at the current DPI scale and animation state."""
+
+    def __init__(self, scale: float = 1.0) -> None:
+        self.scale = _clamp(float(scale), 0.5, 4.0)
+        self.size = max(24, int(round(MASCOT_SIZE * self.scale)))
+        self.unit = self.size / MASCOT_SIZE
+        self._base = bytes(_render_base(self.scale, self.size))
+
+    def render(
+        self,
+        state: str,
+        gaze: tuple[float, float] = (0.0, 0.0),
+        blink: float = 0.0,
+        phase: float = 0.0,
+        previous_state: Optional[str] = None,
+        transition: float = 1.0,
+    ) -> bytes:
+        size = self.size
+        u = self.unit
+        buf = bytearray(self._base)
+        blink = _clamp(float(blink), 0.0, 1.0)
+        gaze_x, gaze_y = gaze
+        open_alpha = 1.0 - blink
+        for eye_x, eye_y in (EYE_LEFT, EYE_RIGHT):
+            ex = (eye_x + gaze_x) * u
+            ey = (eye_y + gaze_y) * u
+            if open_alpha > 0.001:
+                _ellipse(buf, size, ex, ey, 2.4 * u, 3.4 * u, INK, open_alpha)
+                _disc(
+                    buf, size,
+                    ex + 0.9 * u, ey - 1.3 * u, max(0.6, 0.9 * u),
+                    WHITE, 0.9 * open_alpha,
+                )
+            if blink > 0.001:
+                _stroke(
+                    buf, size,
+                    [(ex - 3.2 * u, ey), (ex + 3.2 * u, ey)],
+                    max(1.0, 2.0 * u), INK, blink,
+                )
+        transition = _clamp(float(transition), 0.0, 1.0)
+        if previous_state is not None and transition < 1.0:
+            eased = 1.0 - transition
+            self._draw_features(buf, previous_state, eased, phase)
+        if transition > 0.0:
+            self._draw_features(buf, state, transition, phase)
+        return bytes(buf)
+
+    def _draw_features(self, buf: bytearray, state: str, alpha: float, phase: float) -> None:
+        if alpha <= 0.001:
+            return
+        size = self.size
+        u = self.unit
+        canvas = bytearray(buf)
+
+        def blend_stroke(points: list[tuple[float, float]], width: float,
+                         rgb: tuple[int, ...], factor: float = 1.0) -> None:
+            _stroke(canvas, size, points, max(1.0, width * u), rgb, alpha * factor)
+
+        def blend_disc(cx: float, cy: float, radius: float, rgb: tuple[int, ...],
+                       factor: float = 1.0) -> None:
+            _disc(canvas, size, cx * u, cy * u, radius * u, rgb, alpha * factor)
+
+        def blend_ellipse(cx: float, cy: float, rx: float, ry: float, rgb: tuple[int, ...],
+                          factor: float = 1.0) -> None:
+            _ellipse(canvas, size, cx * u, cy * u, rx * u, ry * u, rgb, alpha * factor)
+
+        # Eyebrows are mirrored around the face axis and sit above each eye.
+        for brow in BROWS_BY_STATE.get(state, ()):
+            blend_stroke([(x * u, y * u) for x, y in brow], 2.0, BROWN)
+
+        mouth_x, mouth_y = MOUTH_CENTER
+        if state == "error":
+            points = _arc(mouth_x * u, (mouth_y + 5.0) * u, 6.0 * u, 4.0 * u, 200, 340)
+            blend_stroke(points, 1.8, INK)
+        elif state in {"thinking", "approval"}:
+            blend_ellipse(mouth_x, mouth_y, 1.8, 2.2, INK)
+        elif state == "speaking":
+            opening = 1.2 + abs(math.sin(phase * 3.0)) * 1.6
+            blend_ellipse(mouth_x, mouth_y, 2.4, opening, INK)
+        else:
+            points = _arc(mouth_x * u, (mouth_y - 2.0) * u, 6.0 * u, 3.5 * u, 20, 160)
+            blend_stroke(points, 1.8, INK)
+
+        if state in {"thinking", "approval"}:
+            for index, (dot_x, dot_y) in enumerate(DOTS):
+                radius = 2.0 if (int(phase) + index) % 3 == 0 else 1.4
+                blend_disc(dot_x, dot_y, radius, DOT)
+        if state == "success":
+            blend_disc(*BADGE_CENTER, 8.0, SUCCESS_RGB)
+            blend_stroke(
+                [(99.0 * u, 16.0 * u), (102.0 * u, 19.0 * u), (109.0 * u, 12.0 * u)],
+                2.0, WHITE,
+            )
+        elif state == "error":
+            blend_disc(*BADGE_CENTER, 8.0, ERROR_RGB)
+            blend_stroke([(104.0 * u, 11.0 * u), (104.0 * u, 17.0 * u)], 2.0, WHITE)
+            blend_disc(104.0, 21.0, 1.1, WHITE)
+        buf[:] = canvas
 
 
 # ------------------------------------------------------------------ win32
@@ -225,49 +521,60 @@ def _render_base() -> bytearray:
 class _LayeredWindow:
     """Pushes premultiplied BGRA frames to a per-pixel alpha window via GDI."""
 
-    def __init__(self) -> None:
+    def __init__(self, size: int = MASCOT_SIZE) -> None:
+        self._size = max(1, int(size))
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
-        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        self._gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self._user32.GetDC.restype = ctypes.c_void_p
         self._user32.GetDC.argtypes = [ctypes.c_void_p]
+        self._user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         self._user32.UpdateLayeredWindow.restype = wintypes.BOOL
         self._user32.UpdateLayeredWindow.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_POINT), ctypes.POINTER(_SIZE),
             ctypes.c_void_p, ctypes.POINTER(_POINT), wintypes.DWORD,
             ctypes.POINTER(_BLENDFUNCTION), wintypes.DWORD,
         ]
-        gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
-        gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
-        gdi32.CreateDIBSection.restype = ctypes.c_void_p
-        gdi32.CreateDIBSection.argtypes = [
+        self._gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+        self._gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        self._gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+        self._gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+        self._gdi32.CreateDIBSection.restype = ctypes.c_void_p
+        self._gdi32.CreateDIBSection.argtypes = [
             ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wintypes.UINT,
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, wintypes.DWORD,
         ]
-        gdi32.SelectObject.restype = ctypes.c_void_p
-        gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self._gdi32.SelectObject.restype = ctypes.c_void_p
+        self._gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
         self._screen_dc = self._user32.GetDC(None)
-        self._memory_dc = gdi32.CreateCompatibleDC(self._screen_dc)
+        self._memory_dc = self._gdi32.CreateCompatibleDC(self._screen_dc)
         info = BITMAPINFO()
         info.bmiHeader.biSize = ctypes.sizeof(info.bmiHeader)
-        info.bmiHeader.biWidth = MASCOT_SIZE
-        info.bmiHeader.biHeight = -MASCOT_SIZE  # top-down rows
+        info.bmiHeader.biWidth = self._size
+        info.bmiHeader.biHeight = -self._size  # top-down rows
         info.bmiHeader.biPlanes = 1
         info.bmiHeader.biBitCount = 32
         info.bmiHeader.biCompression = 0
         bits = ctypes.c_void_p()
-        bitmap = gdi32.CreateDIBSection(
+        self._bitmap = self._gdi32.CreateDIBSection(
             self._memory_dc, ctypes.byref(info), 0, ctypes.byref(bits), None, 0,
         )
-        if not bitmap or not bits.value:
+        if not self._bitmap or not bits.value:
             raise OSError("Impossibile creare il buffer del pannello Winzi.")
         self._bits = bits.value
-        gdi32.SelectObject(self._memory_dc, bitmap)
+        self._gdi32.SelectObject(self._memory_dc, self._bitmap)
+
+    @property
+    def size(self) -> int:
+        return self._size
 
     def push(self, hwnd: int, x: int, y: int, pixels: bytes) -> bool:
-        ctypes.memmove(self._bits, pixels, len(pixels))
+        expected = self._size * self._size * 4
+        if len(pixels) != expected:
+            raise ValueError(f"Frame mascotte non valido: {len(pixels)} byte invece di {expected}.")
+        ctypes.memmove(self._bits, pixels, expected)
         destination = _POINT(int(x), int(y))
-        size = _SIZE(MASCOT_SIZE, MASCOT_SIZE)
+        size = _SIZE(self._size, self._size)
         source = _POINT(0, 0)
         blend = _BLENDFUNCTION(0, 0, 255, AC_SRC_ALPHA)
         return bool(self._user32.UpdateLayeredWindow(
@@ -276,6 +583,20 @@ class _LayeredWindow:
             ctypes.c_void_p(self._memory_dc), ctypes.byref(source),
             0, ctypes.byref(blend), ULW_ALPHA,
         ))
+
+    def close(self) -> None:
+        try:
+            if getattr(self, "_memory_dc", None):
+                self._gdi32.DeleteDC(ctypes.c_void_p(self._memory_dc))
+                self._memory_dc = None
+            if getattr(self, "_bitmap", None):
+                self._gdi32.DeleteObject(ctypes.c_void_p(self._bitmap))
+                self._bitmap = None
+            if getattr(self, "_screen_dc", None):
+                self._user32.ReleaseDC(None, ctypes.c_void_p(self._screen_dc))
+                self._screen_dc = None
+        except Exception:
+            pass
 
 
 def _style_window(hwnd: int, layered: bool, click_through: bool) -> None:
@@ -296,6 +617,230 @@ def _style_window(hwnd: int, layered: bool, click_through: bool) -> None:
         extended &= ~WS_EX_TRANSPARENT
     set_long(hwnd, GWL_EXSTYLE, extended)
     user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(-1), 0, 0, 0, 0, SWP_FLAGS)
+
+
+def _win32_place_window(hwnd: int, x: int, y: int, width: int, height: int) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        # HWND_TOPMOST (-1), SWP_NOACTIVATE (0x10)
+        return bool(user32.SetWindowPos(
+            ctypes.c_void_p(hwnd), ctypes.c_void_p(-1),
+            int(x), int(y), int(width), int(height), 0x0010,
+        ))
+    except Exception:
+        return False
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def _monitor_work_area(
+    x: int, y: int, fallback_width: int = 1920, fallback_height: int = 1080,
+) -> tuple[int, int, int, int]:
+    """Return the work area (taskbar excluded) of the monitor containing a point."""
+    fallback = (0, 0, int(fallback_width), int(fallback_height))
+    if sys.platform != "win32":
+        return fallback
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.MonitorFromPoint.argtypes = [_POINT, wintypes.DWORD]
+        user32.MonitorFromPoint.restype = ctypes.c_void_p
+        user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MonitorInfo)]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        monitor = user32.MonitorFromPoint(_POINT(int(x), int(y)), 2)  # NEAREST
+        if not monitor:
+            return fallback
+        info = _MonitorInfo()
+        info.cbSize = ctypes.sizeof(_MonitorInfo)
+        if not user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+            return fallback
+        work = info.rcWork
+        if work.right <= work.left or work.bottom <= work.top:
+            return fallback
+        return (int(work.left), int(work.top), int(work.right), int(work.bottom))
+    except Exception:
+        return fallback
+
+
+def _get_dpi_for_point(x: int, y: int, hwnd: int | None = None) -> int:
+    """Return the effective DPI of the monitor under a point (96 fallback)."""
+    if sys.platform != "win32":
+        return 96
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.MonitorFromPoint.argtypes = [_POINT, wintypes.DWORD]
+        user32.MonitorFromPoint.restype = ctypes.c_void_p
+        monitor = user32.MonitorFromPoint(_POINT(int(x), int(y)), 2)
+        if monitor:
+            try:
+                shcore = ctypes.WinDLL("shcore", use_last_error=True)
+                shcore.GetDpiForMonitor.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int,
+                    ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT),
+                ]
+                shcore.GetDpiForMonitor.restype = ctypes.c_long
+                dpi_x = wintypes.UINT()
+                dpi_y = wintypes.UINT()
+                if shcore.GetDpiForMonitor(
+                    ctypes.c_void_p(monitor), 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y),
+                ) == 0 and dpi_x.value > 0:
+                    return int(dpi_x.value)
+            except Exception:
+                pass
+        if hwnd and hasattr(user32, "GetDpiForWindow"):
+            user32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
+            user32.GetDpiForWindow.restype = wintypes.UINT
+            dpi = int(user32.GetDpiForWindow(ctypes.c_void_p(hwnd)))
+            if dpi > 0:
+                return dpi
+        if hasattr(user32, "GetDpiForSystem"):
+            user32.GetDpiForSystem.restype = wintypes.UINT
+            dpi = int(user32.GetDpiForSystem())
+            if dpi > 0:
+                return dpi
+    except Exception:
+        pass
+    return 96
+
+
+def _dpi_to_scale(dpi: int) -> float:
+    return _clamp(float(dpi) / 96.0, 0.5, 4.0)
+
+
+def _place_window(window: Any, x: int, y: int, width: int, height: int) -> None:
+    """Place a Tk toplevel in physical pixels, supporting negative monitor coords."""
+    if hasattr(window, "wm_frame"):
+        try:
+            hwnd = int(window.wm_frame(), 16)
+            if _win32_place_window(hwnd, x, y, width, height):
+                return
+        except Exception:
+            pass
+    try:
+        window.geometry(f"{int(width)}x{int(height)}+{int(x)}+{int(y)}")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- placement
+
+class BubblePlacement(NamedTuple):
+    x: int
+    y: int
+    tail_x: int
+    tail_side: str  # "above": bubble above mascot, tail on the bottom
+
+
+def compute_bubble_placement(
+    *,
+    mascot_center_x: float,
+    mascot_top: float,
+    mascot_bottom: float,
+    bubble_width: int,
+    bubble_height: int,
+    work_area: tuple[int, int, int, int],
+    margin: int,
+    tail_inset: int,
+    overlap: int,
+) -> BubblePlacement:
+    """Choose a bubble position fully inside the work area, near the mascot."""
+    left, top, right, bottom = work_area
+    min_x = left + margin
+    max_x = max(min_x, right - margin - bubble_width)
+    desired_x = round(mascot_center_x - bubble_width / 2)
+    bubble_x = int(_clamp(desired_x, min_x, max_x))
+    max_tail_x = max(tail_inset, bubble_width - tail_inset)
+    tail_x = int(_clamp(round(mascot_center_x - bubble_x), tail_inset, max_tail_x))
+
+    top_limit = top + margin
+    bottom_limit = bottom - margin
+    above_bottom = mascot_top + overlap
+    below_top = mascot_bottom - overlap
+    above_room = above_bottom - top_limit
+    below_room = bottom_limit - below_top
+
+    if bubble_height <= above_room:
+        side, y = "above", above_bottom - bubble_height
+    elif bubble_height <= below_room:
+        side, y = "below", below_top
+    elif above_room >= below_room:
+        side, y = "above", above_bottom - bubble_height
+    else:
+        side, y = "below", below_top
+    max_y = max(top_limit, bottom_limit - bubble_height)
+    bubble_y = int(_clamp(y, top_limit, max_y))
+    return BubblePlacement(bubble_x, bubble_y, tail_x, side)
+
+
+def clamp_mascot_position(
+    x: int, y: int, size: int, work_area: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    """Keep the mascot fully reachable inside the monitor work area."""
+    left, top, right, bottom = work_area
+    max_x = max(left, right - size)
+    max_y = max(top, bottom - size)
+    return (int(_clamp(x, left, max_x)), int(_clamp(y, top, max_y)))
+
+
+def _arc_points(cx: float, cy: float, radius: float, start: float, end: float,
+                steps: int = 6) -> list[tuple[float, float]]:
+    return [
+        (cx + radius * math.cos(math.radians(start + (end - start) * i / steps)),
+         cy + radius * math.sin(math.radians(start + (end - start) * i / steps)))
+        for i in range(steps + 1)
+    ]
+
+
+def bubble_outline_points(
+    width: float,
+    height: float,
+    inset: float,
+    body_top: float,
+    body_bottom: float,
+    radius: float,
+    tail_side: str,
+    tail_x: float,
+    tail_half: float,
+    tail_height: float,
+) -> list[tuple[float, float]]:
+    """Closed outline of a rounded bubble with a real tail on top or bottom."""
+    x0 = inset
+    x1 = width - inset
+    y0 = body_top
+    y1 = body_bottom
+    r = max(1.0, min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+    points: list[tuple[float, float]] = []
+    # Top-left corner, clockwise from the left edge.
+    points.extend(_arc_points(x0 + r, y0 + r, r, 180, 270))
+    if tail_side == "below":
+        points.append((tail_x - tail_half, y0))
+        points.append((tail_x, y0 - tail_height))
+        points.append((tail_x + tail_half, y0))
+    points.append((x1 - r, y0))
+    points.extend(_arc_points(x1 - r, y0 + r, r, 270, 360))
+    points.append((x1, y1 - r))
+    points.extend(_arc_points(x1 - r, y1 - r, r, 0, 90))
+    if tail_side == "above":
+        points.append((tail_x + tail_half, y1))
+        points.append((tail_x, y1 + tail_height))
+        points.append((tail_x - tail_half, y1))
+    points.append((x0 + r, y1))
+    points.extend(_arc_points(x0 + r, y1 - r, r, 90, 180))
+    points.append((x0, y0 + r))
+    return points
 
 
 # ---------------------------------------------------------------- server io
@@ -330,24 +875,44 @@ class WinziOverlay:
     """Mascot plus speech bubble, driven by server events."""
 
     def __init__(self) -> None:
-        self._base = _render_base()
+        self._renderer: Optional[MascotRenderer] = None
         self._layer: Optional[_LayeredWindow] = None
+        self._scale = 1.0
+        self._size = MASCOT_SIZE
         self._state = "idle"
+        self._previous_state: Optional[str] = None
+        self._transition = 1.0
         self._title = "Winzi"
         self._detail = ""
         self._approval: Optional[dict[str, Any]] = None
-        self._blink = False
+        self._blink_target = 0.0
+        self._blink_amount = 0.0
         self._phase = 0.0
+        self._gaze_x = 0.0
+        self._gaze_y = 0.0
         self._visible = False
         self._capturing = False
         self._closing = False
         self._server_seen = False
         self._hide_job: Optional[str] = None
-        self._drag: Optional[tuple[int, int]] = None
+        self._frame_job: Optional[str] = None
+        self._frame_last = 0.0
+        self._drag: Optional[tuple[float, float]] = None
         self._mascot_x = 0
         self._mascot_y = 0
-        self._screen_w = 0
+        self._screen_w = 1920
+        self._screen_h = 1080
+        self._work_area = (0, 0, 1920, 1080)
+        self._initialized = False
         self._bubble_total = 0
+        self._content_key: Any = None
+        self._content_bbox: Optional[tuple[int, int, int, int]] = None
+        self._content_body_h = 0
+        self._content_body_top: Optional[int] = None
+        self._fonts: dict[str, Any] = {}
+        self._last_frame_key: Any = None
+        self._last_frame_pixels: Optional[bytes] = None
+        self._last_push: Optional[tuple[int, int, int]] = None
 
     def run(self) -> None:
         import tkinter as tk
@@ -356,13 +921,20 @@ class WinziOverlay:
         self._root = root
         root.withdraw()
         self._screen_w = root.winfo_screenwidth()
-        self._mascot_x = self._screen_w - MASCOT_SIZE - EDGE_RIGHT
-        self._mascot_y = root.winfo_screenheight() - MASCOT_SIZE - EDGE_BOTTOM
+        self._screen_h = root.winfo_screenheight()
+        self._work_area = _monitor_work_area(
+            max(0, self._screen_w - 1), max(0, self._screen_h - 1),
+            self._screen_w, self._screen_h,
+        )
+        self._mascot_x = self._work_area[2] - MASCOT_SIZE - EDGE_RIGHT
+        self._mascot_y = self._work_area[3] - MASCOT_SIZE - EDGE_BOTTOM
 
         self._mascot = tk.Toplevel(root)
         self._mascot.overrideredirect(True)
         self._mascot.attributes("-topmost", True)
-        self._mascot.geometry(f"{MASCOT_SIZE}x{MASCOT_SIZE}+{self._mascot_x}+{self._mascot_y}")
+        self._mascot.geometry(
+            f"{MASCOT_SIZE}x{MASCOT_SIZE}+{self._mascot_x}+{self._mascot_y}"
+        )
         self._mascot.bind("<ButtonPress-1>", self._on_press)
         self._mascot.bind("<B1-Motion>", self._on_drag)
         self._mascot.bind("<ButtonRelease-1>", self._on_release)
@@ -371,41 +943,145 @@ class WinziOverlay:
         self._bubble = tk.Toplevel(root)
         self._bubble.overrideredirect(True)
         self._bubble.attributes("-topmost", True)
+        canvas_bg = CREAM
+        try:
+            # On Windows this makes the area around the rounded bubble and its
+            # tail truly transparent, so no square container clips the shape.
+            self._bubble.attributes("-transparentcolor", TRANSPARENT_KEY)
+            self._bubble.configure(bg=TRANSPARENT_KEY)
+            canvas_bg = TRANSPARENT_KEY
+        except Exception:
+            try:
+                self._bubble.configure(bg=CREAM)
+            except Exception:
+                pass
         self._canvas = tk.Canvas(
             self._bubble, width=BUBBLE_WIDTH, height=120,
-            bg=CREAM, highlightthickness=0, bd=0,
+            bg=canvas_bg, highlightthickness=0, bd=0,
         )
         self._canvas.pack()
         self._canvas.tag_bind("approve", "<ButtonPress-1>", lambda _event: self._decide(True))
         self._canvas.tag_bind("reject", "<ButtonPress-1>", lambda _event: self._decide(False))
         self._bubble.withdraw()
 
+        self._sync_environment(force=True)
         root.after(POLL_MS, self._poll)
-        root.after(FRAME_MS, self._frame)
         root.after(400, self._schedule_blink)
         root.mainloop()
+
+    # --------------------------------------------------------- environment
+
+    def _apply_scale(self) -> None:
+        import tkinter.font as tkfont
+
+        self._renderer = MascotRenderer(self._scale)
+        self._size = self._renderer.size
+        self._fonts = {
+            key: tkfont.Font(
+                root=self._root,
+                family=family,
+                size=-max(6, int(round(pixels * self._scale))),
+            )
+            for key, (family, pixels) in FONT_PIXELS.items()
+        }
+        if self._layer is not None:
+            self._layer.close()
+            self._layer = None
+        self._last_frame_key = None
+        self._last_push = None
+
+    def _sync_environment(
+        self,
+        force: bool = False,
+        probe_x: Optional[int] = None,
+        probe_y: Optional[int] = None,
+        reposition: bool = True,
+    ) -> bool:
+        if not hasattr(self, "_root") or self._renderer is None and not force:
+            return False
+        if probe_x is None:
+            probe_x = int(self._mascot_x + self._size / 2)
+        if probe_y is None:
+            probe_y = int(self._mascot_y + self._size / 2)
+        try:
+            self._screen_w = self._root.winfo_screenwidth()
+            self._screen_h = self._root.winfo_screenheight()
+        except Exception:
+            pass
+        work = _monitor_work_area(
+            int(probe_x), int(probe_y), self._screen_w, self._screen_h,
+        )
+        dpi = _get_dpi_for_point(int(probe_x), int(probe_y))
+        scale = _dpi_to_scale(dpi)
+        old_work = self._work_area
+        old_scale = self._scale
+        old_size = self._size
+        changed = False
+        if not self._initialized:
+            self._work_area = work
+            self._scale = scale
+            self._apply_scale()
+            self._mascot_x = work[2] - self._size - int(round(EDGE_RIGHT * scale))
+            self._mascot_y = work[3] - self._size - int(round(EDGE_BOTTOM * scale))
+            self._mascot_x, self._mascot_y = clamp_mascot_position(
+                self._mascot_x, self._mascot_y, self._size, work,
+            )
+            self._initialized = True
+            changed = True
+        elif work != old_work or abs(scale - old_scale) > 0.001:
+            if reposition:
+                center_x_dip = (
+                    (self._mascot_x + old_size / 2.0) - old_work[0]
+                ) / old_scale
+                center_y_dip = (
+                    (self._mascot_y + old_size / 2.0) - old_work[1]
+                ) / old_scale
+                self._work_area = work
+                if abs(scale - old_scale) > 0.001:
+                    self._scale = scale
+                    self._apply_scale()
+                self._mascot_x = int(round(
+                    work[0] + center_x_dip * self._scale - self._size / 2.0
+                ))
+                self._mascot_y = int(round(
+                    work[1] + center_y_dip * self._scale - self._size / 2.0
+                ))
+            else:
+                self._work_area = work
+                if abs(scale - old_scale) > 0.001:
+                    self._scale = scale
+                    self._apply_scale()
+            self._mascot_x, self._mascot_y = clamp_mascot_position(
+                self._mascot_x, self._mascot_y, self._size, work,
+            )
+            changed = True
+        return changed
 
     # ------------------------------------------------------------ windows
 
     def _show(self, click_through: bool = True) -> None:
-        if self._capturing:
+        if self._capturing or self._closing:
             return
         self._cancel_hide()
         self._visible = True
-        if self._layer is None:
-            self._layer = _LayeredWindow()
+        if self._layer is None or self._layer.size != self._size:
+            if self._layer is not None:
+                self._layer.close()
+            self._layer = _LayeredWindow(self._size)
         self._mascot.deiconify()
         self._bubble.deiconify()
         self._root.update_idletasks()
         _style_window(self._hwnd(self._mascot), layered=True, click_through=False)
         _style_window(self._hwnd(self._bubble), layered=False, click_through=click_through)
         self._layout()
-        self._paint_mascot()
+        self._paint_mascot(force=True)
+        self._start_animation()
 
     def _hide(self) -> None:
         self._hide_job = None
         if self._approval is None:
             self._visible = False
+            self._stop_animation()
             self._mascot.withdraw()
             self._bubble.withdraw()
 
@@ -415,87 +1091,233 @@ class WinziOverlay:
 
     def _cancel_hide(self) -> None:
         if self._hide_job is not None:
-            self._root.after_cancel(self._hide_job)
+            try:
+                self._root.after_cancel(self._hide_job)
+            except Exception:
+                pass
             self._hide_job = None
 
     def _hwnd(self, window: Any) -> int:
         return int(window.wm_frame(), 16)
 
     def _refresh(self, click_through: bool = True) -> None:
-        self._layout()
+        self._sync_environment()
+        self._last_frame_key = None
         self._show(click_through)
 
+    # ---------------------------------------------------------- bubble UI
+
     def _layout(self) -> None:
-        """Redraw the bubble for the current content and place it above the mascot."""
+        """Redraw the bubble and place it inside the current monitor work area."""
+        if not hasattr(self, "_canvas"):
+            return
+        u = self._scale
+        work = self._work_area
         canvas = self._canvas
-        canvas.delete("all")
-        inner_left = BUBBLE_PAD
-        inner_width = BUBBLE_WIDTH - 2 * BUBBLE_PAD
-        y = BUBBLE_PAD
-        canvas.create_oval(inner_left, y + 5, inner_left + 10, y + 15,
-                           fill=self._status_color(), outline="")
-        title = canvas.create_text(inner_left + 18, y, text=self._title, anchor="nw",
-                                   font=FONT_TITLE, fill=TEXT, width=inner_width - 18)
-        y = self._bottom(title) + 6
-        if self._detail:
-            detail = canvas.create_text(inner_left, y, text=self._detail, anchor="nw",
-                                        font=FONT_BODY, fill=TEXT_SOFT, width=inner_width)
-            y = self._bottom(detail) + 8
-        if self._approval:
-            y = self._draw_approval(inner_left, y, inner_width)
-        body_bottom = y + BUBBLE_PAD - 4
+        margin = max(2, int(round(BUBBLE_MARGIN * u)))
+        available_w = max(40, work[2] - work[0] - 2 * margin)
+        width = max(40, min(int(round(BUBBLE_WIDTH * u)), available_w))
+        max_total_h = max(80, work[3] - work[1] - 2 * margin)
+        border = max(1, int(round(2 * u)))
+        edge = int(math.ceil(border / 2.0)) + 1
+        tail_h = max(1, int(round(TAIL_HEIGHT * u)))
+        tail_inset = max(edge + 1, min(int(round(TAIL_INSET * u)), max(edge + 1, width // 3)))
+        tail_half = max(1.0, min(TAIL_HALF_WIDTH * u, float(tail_inset - edge)))
+        radius = min(BUBBLE_RADIUS * u, max(1.0, width / 2.0))
+        pad = max(edge + 2, int(round(BUBBLE_PAD * u)))
+        body_pad = max(edge + 1, int(round((BUBBLE_PAD - 3) * u)))
+        inner_w = max(20, width - 2 * pad)
 
-        bubble_x = self._screen_w - BUBBLE_WIDTH - EDGE_RIGHT
-        tail_x = self._mascot_x + MASCOT_SIZE // 2 - bubble_x
-        tail_x = max(24, min(BUBBLE_WIDTH - 24, tail_x))
-        canvas.create_polygon(
-            tail_x - 12, body_bottom - 2, tail_x + 12, body_bottom - 2, tail_x, body_bottom + TAIL_HEIGHT - 1,
-            fill=CREAM, outline=CREAM_EDGE, width=2, tags="bg",
+        detail, approval_text, command = self._effective_texts()
+        content_key = (
+            width, round(u, 4), self._title, detail, approval_text, command,
+            self._status_color(), self._approval is not None,
         )
-        canvas.create_rectangle(1, 1, BUBBLE_WIDTH - 1, body_bottom, fill=CREAM,
-                                outline=CREAM_EDGE, width=2, tags="bg")
+        if (
+            content_key == self._content_key
+            and self._content_bbox is not None
+            and self._canvas.find_withtag("fg")
+        ):
+            bbox = self._content_bbox
+            body_h = self._content_body_h
+        else:
+            texts = [detail, approval_text, command]
+            for _ in range(20):
+                bbox = self._compose_content(
+                    width, inner_w, pad, u, texts[0], texts[1], texts[2],
+                )
+                body_h = max(1, (bbox[3] - bbox[1])) + 2 * body_pad
+                total_h = body_h + tail_h + 2 * edge
+                if total_h <= max_total_h:
+                    break
+                target = max(range(3), key=lambda index: len(texts[index]))
+                if not texts[target]:
+                    break
+                new_len = max(
+                    0, len(texts[target]) - max(8, int(len(texts[target]) * 0.25)),
+                )
+                texts[target] = self._truncate(texts[target], new_len)
+            else:
+                bbox = self._compose_content(
+                    width, inner_w, pad, u, texts[0], texts[1], texts[2],
+                )
+                body_h = max(1, (bbox[3] - bbox[1])) + 2 * body_pad
+            self._content_key = content_key
+            self._content_bbox = bbox
+            self._content_body_h = body_h
+            self._content_body_top = None
+        total_h = body_h + tail_h + 2 * edge
+
+        placement = compute_bubble_placement(
+            mascot_center_x=self._mascot_x + MASCOT_CENTER_X * u,
+            mascot_top=self._mascot_y + MASCOT_TOP * u,
+            mascot_bottom=self._mascot_y + MASCOT_BOTTOM * u,
+            bubble_width=width,
+            bubble_height=total_h,
+            work_area=work,
+            margin=margin,
+            tail_inset=tail_inset,
+            overlap=int(round(BUBBLE_TAIL_GAP * u)),
+        )
+        tail_side = placement.tail_side
+        body_top = edge + (tail_h if tail_side == "below" else 0)
+        body_bottom = body_top + body_h
+        if self._content_body_top != body_top:
+            if self._content_body_top is None:
+                dy = body_top + body_pad - bbox[1]
+            else:
+                dy = body_top - self._content_body_top
+            canvas.move("fg", 0, dy)
+            self._content_body_top = body_top
+
+        canvas.delete("bg")
+        points = bubble_outline_points(
+            width=width,
+            height=total_h,
+            inset=edge,
+            body_top=body_top,
+            body_bottom=body_bottom,
+            radius=radius,
+            tail_side=tail_side,
+            tail_x=placement.tail_x,
+            tail_half=tail_half,
+            tail_height=tail_h,
+        )
+        canvas.create_polygon(
+            points, fill=CREAM, outline=CREAM_EDGE, width=border, tags=("bg",),
+        )
         canvas.tag_lower("bg")
+        canvas.configure(width=width, height=total_h)
+        self._bubble_total = total_h
+        _place_window(self._bubble, placement.x, placement.y, width, total_h)
 
-        total = body_bottom + TAIL_HEIGHT
-        self._bubble_total = total
-        canvas.configure(height=total)
-        bubble_y = max(0, self._mascot_y + 4 - total)
-        self._bubble.geometry(f"{BUBBLE_WIDTH}x{total}+{bubble_x}+{bubble_y}")
-
-    def _draw_approval(self, left: int, y: float, width: int) -> float:
-        canvas = self._canvas
+    def _effective_texts(self) -> tuple[str, str, str]:
         approval = self._approval or {}
         reason = str(approval.get("reason") or "")
         reasons = [f"• {item}" for item in approval.get("reasons") or []]
-        text = "\n".join(part for part in [reason] + reasons if part)
-        if text:
-            item = canvas.create_text(left, y, text=text, anchor="nw", font=FONT_BODY,
-                                      fill=TEXT_SOFT, width=width)
-            y = self._bottom(item) + 10
+        approval_text = "\n".join(part for part in [reason] + reasons if part)
         command = self._short(str(approval.get("command") or ""), 420)
-        code = canvas.create_text(left + 10, y + 8, text=command, anchor="nw",
-                                  font=FONT_CODE, fill=TEXT, width=width - 20)
-        box_bottom = self._bottom(code) + 8
-        box = self._rounded(left, y, left + width, box_bottom, 10, fill=CODE_BG, outline="")
+        return self._detail, approval_text, command
+
+    @staticmethod
+    def _truncate(text: str, limit: int) -> str:
+        if len(text) <= limit:
+            return text
+        if limit <= 0:
+            return ""
+        return text[: limit - 1].rstrip() + "…"
+
+    def _compose_content(
+        self, width: int, inner_w: int, pad: int, u: float,
+        detail: str, approval_text: str, command: str,
+    ) -> tuple[int, int, int, int]:
+        canvas = self._canvas
+        canvas.delete("all")
+        inner_left = pad
+        y = 0
+        dot_top = y + int(round(5 * u))
+        dot_size = max(4, int(round(10 * u)))
+        canvas.create_oval(
+            inner_left, dot_top, inner_left + dot_size, dot_top + dot_size,
+            fill=self._status_color(), outline="", tags=("fg",),
+        )
+        title_x = inner_left + int(round(18 * u))
+        title = canvas.create_text(
+            title_x, y, text=self._title, anchor="nw",
+            font=self._fonts["title"], fill=TEXT,
+            width=max(20, inner_w - int(round(18 * u))), tags=("fg",),
+        )
+        y = self._bottom(title) + int(round(6 * u))
+        if detail:
+            item = canvas.create_text(
+                inner_left, y, text=detail, anchor="nw",
+                font=self._fonts["body"], fill=TEXT_SOFT,
+                width=inner_w, tags=("fg",),
+            )
+            y = self._bottom(item) + int(round(8 * u))
+        if self._approval is not None:
+            y = self._draw_approval(inner_left, y, inner_w, u, approval_text, command)
+        bbox = canvas.bbox("fg")
+        if not bbox:
+            bbox = (0, 0, width, max(1, y))
+        return bbox
+
+    def _draw_approval(
+        self, left: int, y: float, width: int, u: float,
+        approval_text: str, command: str,
+    ) -> float:
+        canvas = self._canvas
+        if approval_text:
+            item = canvas.create_text(
+                left, y, text=approval_text, anchor="nw", font=self._fonts["body"],
+                fill=TEXT_SOFT, width=width, tags=("fg",),
+            )
+            y = self._bottom(item) + int(round(10 * u))
+        code_pad = int(round(10 * u))
+        code = canvas.create_text(
+            left + code_pad, y + int(round(8 * u)), text=command, anchor="nw",
+            font=self._fonts["code"], fill=TEXT,
+            width=max(20, width - 2 * code_pad), tags=("fg",),
+        )
+        box_bottom = self._bottom(code) + int(round(8 * u))
+        box = self._rounded(
+            left, y, left + width, box_bottom, max(1.0, 10 * u),
+            fill=CODE_BG, outline="", tags=("fg",),
+        )
         canvas.tag_lower(box, code)
-        y = box_bottom + 12
-        button_w, button_h = 96, 30
+        y = box_bottom + int(round(12 * u))
+        button_w = max(36, int(round(96 * u)))
+        button_h = max(18, int(round(30 * u)))
+        gap = int(round(8 * u))
         right = left + width
-        self._button(right - button_w, y, button_w, button_h, "Approva", ACCENT, "#ffffff", "approve")
-        self._button(right - 2 * button_w - 8, y, button_w, button_h, "Rifiuta",
-                     NEUTRAL_BUTTON, NEUTRAL_TEXT, "reject")
+        self._button(
+            right - button_w, y, button_w, button_h, "Approva",
+            ACCENT, "#ffffff", "approve",
+        )
+        self._button(
+            right - 2 * button_w - gap, y, button_w, button_h, "Rifiuta",
+            NEUTRAL_BUTTON, NEUTRAL_TEXT, "reject",
+        )
         return y + button_h
 
-    def _button(self, x: float, y: float, width: int, height: int, label: str,
-                fill: str, text_color: str, tag: str) -> None:
-        self._rounded(x, y, x + width, y + height, height / 2, fill=fill, outline="",
-                      tags=("btn", tag))
-        self._canvas.create_text(x + width / 2, y + height / 2, text=label,
-                                 font=FONT_BUTTON, fill=text_color, tags=("btn", tag))
+    def _button(
+        self, x: float, y: float, width: int, height: int, label: str,
+        fill: str, text_color: str, tag: str,
+    ) -> None:
+        self._rounded(
+            x, y, x + width, y + height, height / 2.0, fill=fill, outline="",
+            tags=("fg", "btn", tag),
+        )
+        self._canvas.create_text(
+            x + width / 2.0, y + height / 2.0, text=label,
+            font=self._fonts["button"], fill=text_color, tags=("fg", "btn", tag),
+        )
 
-    def _rounded(self, x0: float, y0: float, x1: float, y1: float, radius: float,
-                 **options: Any) -> int:
-        radius = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+    def _rounded(
+        self, x0: float, y0: float, x1: float, y1: float, radius: float,
+        **options: Any,
+    ) -> int:
+        radius = max(0.5, min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
         points = [
             x0 + radius, y0, x1 - radius, y0, x1, y0, x1, y0 + radius,
             x1, y1 - radius, x1, y1, x1 - radius, y1, x0 + radius, y1,
@@ -522,101 +1344,207 @@ class WinziOverlay:
 
     # ------------------------------------------------------------- mascot
 
-    def _paint_mascot(self) -> None:
-        if not self._visible or self._capturing or self._layer is None:
-            return
-        bob = 0 if self._state == "error" else round(1.5 * math.sin(self._phase))
-        frame = self._compose_frame()
-        self._layer.push(self._hwnd(self._mascot), self._mascot_x, self._mascot_y + bob, frame)
-
-    def _compose_frame(self) -> bytes:
-        size = MASCOT_SIZE
-        buffer = bytearray(self._base)
-        gaze_x, gaze_y = self._gaze()
-        for eye_x, eye_y in (EYE_LEFT, EYE_RIGHT):
-            if self._blink:
-                _stroke(buffer, size, [(eye_x - 3, eye_y), (eye_x + 3, eye_y)], 2.0, INK)
-            else:
-                _ellipse(buffer, size, eye_x + gaze_x, eye_y + gaze_y, 2.4, 3.4, INK)
-                _disc(buffer, size, eye_x + gaze_x + 0.9, eye_y + gaze_y - 1.3, 0.9, WHITE, 0.9)
-        mouth_x, mouth_y = MOUTH_CENTER
-        if self._state == "error":
-            _stroke(buffer, size, [(24, 22), (30, 24)], 2.0, BROWN)
-            _stroke(buffer, size, [(37, 24), (43, 22)], 2.0, BROWN)
-            _stroke(buffer, size, _arc(mouth_x, mouth_y + 5, 6, 4, 200, 340), 1.8, INK)
-        elif self._state in {"thinking", "approval"}:
-            _stroke(buffer, size, [(24, 22), (30, 21)], 2.0, BROWN)
-            _stroke(buffer, size, [(37, 21), (43, 22)], 2.0, BROWN)
-            _ellipse(buffer, size, mouth_x, mouth_y, 1.8, 2.2, INK)
-        elif self._state == "speaking":
-            opening = 1.2 + abs(math.sin(self._phase * 3)) * 1.6
-            _ellipse(buffer, size, mouth_x, mouth_y, 2.4, opening, INK)
-        else:
-            _stroke(buffer, size, _arc(mouth_x, mouth_y - 2, 6, 3.5, 20, 160), 1.8, INK)
-        if self._state in {"thinking", "approval"}:
-            for index, (dot_x, dot_y) in enumerate(DOTS):
-                radius = 2.0 if (int(self._phase) + index) % 3 == 0 else 1.4
-                _disc(buffer, size, dot_x, dot_y, radius, DOT)
-        if self._state == "success":
-            _disc(buffer, size, *BADGE_CENTER, 8, SUCCESS_RGB)
-            _stroke(buffer, size, [(99, 16), (102, 19), (109, 12)], 2.0, WHITE)
-        elif self._state == "error":
-            _disc(buffer, size, *BADGE_CENTER, 8, ERROR_RGB)
-            _stroke(buffer, size, [(104, 11), (104, 17)], 2.0, WHITE)
-            _disc(buffer, size, 104, 21, 1.1, WHITE)
-        return bytes(buffer)
-
-    def _gaze(self) -> tuple[float, float]:
+    def _gaze_target(self) -> tuple[float, float]:
         try:
             pointer_x = self._root.winfo_pointerx()
             pointer_y = self._root.winfo_pointery()
         except Exception:
             return 0.0, 0.0
-        dx = pointer_x - (self._mascot_x + MASCOT_SIZE / 2)
-        dy = pointer_y - (self._mascot_y + 40)
-        return max(-1.6, min(1.6, dx / 120)), max(-1.0, min(1.0, dy / 160))
+        scale = self._scale or 1.0
+        dx = pointer_x - (self._mascot_x + MASCOT_CENTER_X * scale)
+        dy = pointer_y - (self._mascot_y + 40.0 * scale)
+        return (
+            _clamp(dx / (MASCOT_SIZE * scale), -1.6, 1.6),
+            _clamp(dy / (160.0 * scale), -1.0, 1.0),
+        )
+
+    def _gaze(self) -> tuple[float, float]:
+        """Current pointer-relative gaze target (kept for compatibility)."""
+        return self._gaze_target()
+
+    def _compose_frame(self) -> bytes:
+        """Render the current mascot frame (kept as a reusable helper)."""
+        if self._renderer is None:
+            self._renderer = MascotRenderer(self._scale)
+            self._size = self._renderer.size
+        eased = self._transition * self._transition * (3.0 - 2.0 * self._transition)
+        return self._renderer.render(
+            self._state,
+            (self._gaze_x, self._gaze_y),
+            self._blink_amount,
+            self._phase,
+            self._previous_state,
+            eased,
+        )
+
+    def _frame_key(self) -> Any:
+        states = {self._state, self._previous_state}
+        if "speaking" in states:
+            phase_token = round(self._phase, 2)
+        elif states & {"thinking", "approval"}:
+            phase_token = int(self._phase)
+        else:
+            phase_token = 0
+        return (
+            self._state,
+            self._previous_state,
+            round(self._transition, 2),
+            round(self._gaze_x, 2),
+            round(self._gaze_y, 2),
+            round(self._blink_amount, 2),
+            phase_token,
+        )
+
+    def _paint_mascot(self, force: bool = False) -> None:
+        if not self._visible or self._capturing or self._closing:
+            return
+        if self._renderer is None:
+            self._renderer = MascotRenderer(self._scale)
+            self._size = self._renderer.size
+        if self._layer is None or self._layer.size != self._size:
+            if self._layer is not None:
+                self._layer.close()
+            self._layer = _LayeredWindow(self._size)
+        bob_amplitude = 0.0 if self._state == "error" else 1.5 * self._scale
+        bob = int(round(bob_amplitude * math.sin(self._phase))) if bob_amplitude else 0
+        key = self._frame_key()
+        if (
+            force
+            or key != self._last_frame_key
+            or self._last_frame_pixels is None
+            or len(self._last_frame_pixels) != self._size * self._size * 4
+        ):
+            pixels = self._compose_frame()
+            self._last_frame_key = key
+            self._last_frame_pixels = pixels
+        else:
+            pixels = self._last_frame_pixels
+        x = int(self._mascot_x)
+        y = int(self._mascot_y + bob)
+        push_key = (x, y, self._size)
+        if force or push_key != self._last_push:
+            try:
+                self._layer.push(self._hwnd(self._mascot), x, y, pixels)
+                self._last_push = push_key
+            except Exception:
+                pass
+
+    def _start_animation(self) -> None:
+        if self._closing or not self._visible or self._frame_job is not None:
+            return
+        self._frame_last = time.monotonic()
+        try:
+            self._frame_job = self._root.after(FRAME_MS, self._frame)
+        except Exception:
+            self._frame_job = None
+
+    def _stop_animation(self) -> None:
+        if self._frame_job is not None:
+            try:
+                self._root.after_cancel(self._frame_job)
+            except Exception:
+                pass
+            self._frame_job = None
 
     def _frame(self) -> None:
-        if self._closing:
+        self._frame_job = None
+        if self._closing or not self._visible or self._capturing:
             return
-        self._phase += 0.35 + (0.2 if self._state == "thinking" else 0.0)
+        now = time.monotonic()
+        dt = _clamp(now - self._frame_last, 0.001, 0.1)
+        self._frame_last = now
+        rate = 7.9 if self._state == "thinking" else 5.0
+        self._phase += dt * rate
+        if self._previous_state is not None:
+            self._transition = min(1.0, self._transition + dt / TRANSITION_SECONDS)
+            if self._transition >= 1.0:
+                self._previous_state = None
+                self._transition = 1.0
+        if self._blink_target > self._blink_amount:
+            self._blink_amount = min(
+                self._blink_target, self._blink_amount + dt / BLINK_CLOSE_SECONDS,
+            )
+        elif self._blink_target < self._blink_amount:
+            self._blink_amount = max(
+                self._blink_target, self._blink_amount - dt / BLINK_OPEN_SECONDS,
+            )
+        target_x, target_y = self._gaze_target()
+        factor = min(1.0, dt * 12.0)
+        self._gaze_x += (target_x - self._gaze_x) * factor
+        self._gaze_y += (target_y - self._gaze_y) * factor
         self._paint_mascot()
-        self._root.after(FRAME_MS, self._frame)
+        try:
+            self._frame_job = self._root.after(FRAME_MS, self._frame)
+        except Exception:
+            self._frame_job = None
 
     def _schedule_blink(self) -> None:
         if self._closing:
             return
-        self._blink = True
-        self._root.after(140, self._end_blink)
+        self._blink_target = 1.0
+        try:
+            self._root.after(140, self._end_blink)
+        except Exception:
+            pass
 
     def _end_blink(self) -> None:
         if self._closing:
             return
-        self._blink = False
-        self._root.after(2400 + int(2400 * random.random()), self._schedule_blink)
+        self._blink_target = 0.0
+        try:
+            self._root.after(2400 + int(2400 * random.random()), self._schedule_blink)
+        except Exception:
+            pass
+
+    def _set_state(self, state: str) -> None:
+        if state != self._state:
+            self._previous_state = self._state
+            self._transition = 0.0
+            self._state = state
+
+    # -------------------------------------------------------------- drag
 
     def _on_press(self, event: Any) -> None:
-        self._drag = (event.x_root - self._mascot_x, event.y_root - self._mascot_y)
+        scale = self._scale or 1.0
+        self._drag = (
+            (event.x_root - self._mascot_x) / scale,
+            (event.y_root - self._mascot_y) / scale,
+        )
 
     def _on_drag(self, event: Any) -> None:
         if self._drag is None:
             return
-        self._mascot_x = event.x_root - self._drag[0]
-        self._mascot_y = event.y_root - self._drag[1]
+        self._sync_environment(
+            probe_x=event.x_root, probe_y=event.y_root, reposition=False,
+        )
+        x = int(round(event.x_root - self._drag[0] * self._scale))
+        y = int(round(event.y_root - self._drag[1] * self._scale))
+        self._mascot_x, self._mascot_y = clamp_mascot_position(
+            x, y, self._size, self._work_area,
+        )
+        self._last_frame_key = None
         self._layout()
-        self._paint_mascot()
+        self._paint_mascot(force=True)
 
     def _on_release(self, _event: Any) -> None:
         self._drag = None
+        if self._visible:
+            self._sync_environment()
+            self._layout()
+            self._paint_mascot(force=True)
 
     # ----------------------------------------------------------- captures
 
     def _begin_capture(self) -> None:
         self._capturing = True
         self._cancel_hide()
+        self._stop_animation()
         self._mascot.withdraw()
         self._bubble.withdraw()
-        self._root.update()
+        try:
+            self._root.update()
+        except Exception:
+            pass
         try:
             _request_json("/api/overlay-ack", {})
         except (OSError, ValueError, urllib.error.URLError):
@@ -625,6 +1553,8 @@ class WinziOverlay:
     def _end_capture(self) -> None:
         self._capturing = False
         if self._visible:
+            self._sync_environment()
+            self._last_frame_key = None
             self._show(click_through=self._approval is None)
 
     # ------------------------------------------------------------- events
@@ -639,7 +1569,15 @@ class WinziOverlay:
         if events is None:
             if self._server_seen:
                 self._closing = True
-                self._root.destroy()
+                self._cancel_hide()
+                self._stop_animation()
+                if self._layer is not None:
+                    self._layer.close()
+                    self._layer = None
+                try:
+                    self._root.destroy()
+                except Exception:
+                    pass
                 return
         else:
             self._server_seen = True
@@ -647,7 +1585,13 @@ class WinziOverlay:
                 for event in events:
                     if isinstance(event, dict):
                         self._handle_event(event)
-        self._root.after(POLL_MS, self._poll)
+        if self._visible and not self._closing and self._sync_environment():
+            self._layout()
+            self._paint_mascot(force=True)
+        try:
+            self._root.after(POLL_MS, self._poll)
+        except Exception:
+            pass
 
     def _handle_event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -658,12 +1602,12 @@ class WinziOverlay:
         elif kind == "status":
             self._handle_status(event)
         elif kind == "message":
-            self._state = "speaking"
+            self._set_state("speaking")
             self._title = "Ti spiego"
             self._detail = self._short(str(event.get("text") or ""), 320)
             self._refresh()
         elif kind == "approval":
-            self._state = "approval"
+            self._set_state("approval")
             self._approval = event
             risk = str(event.get("risk") or "CAUTION")
             self._title = "Serve la tua conferma"
@@ -673,31 +1617,34 @@ class WinziOverlay:
             if self._approval and self._approval.get("id") == event.get("id"):
                 approved = bool(event.get("approved"))
                 self._approval = None
-                self._state = "acting" if approved else "error"
+                self._set_state("acting" if approved else "error")
                 self._title = "Conferma registrata" if approved else "Azione rifiutata"
                 self._detail = ""
                 self._refresh()
         elif kind == "command_result":
             code = event.get("code", 1)
-            self._state = "success" if code == 0 else "error"
-            self._title = ("Azione completata" if code == 0
-                           else "Comando rifiutato" if code == 125 else "Azione non riuscita")
+            self._set_state("success" if code == 0 else "error")
+            self._title = (
+                "Azione completata" if code == 0
+                else "Comando rifiutato" if code == 125
+                else "Azione non riuscita"
+            )
             self._detail = self._short(str(event.get("command") or ""), 200)
             self._refresh()
         elif kind == "notice":
-            self._state = "speaking"
+            self._set_state("speaking")
             self._title = "Nota"
             self._detail = self._short(str(event.get("text") or ""), 320)
             self._refresh()
         elif kind == "error":
-            self._state = "error"
+            self._set_state("error")
             self._title = "Si è verificato un problema"
             self._detail = self._short(str(event.get("text") or ""), 320)
             self._refresh()
         elif kind == "task_finished":
             self._approval = None
             if self._state not in {"success", "error"}:
-                self._state = "success"
+                self._set_state("success")
                 self._title = "Attività terminata"
             self._refresh()
             self._hide_later()
@@ -715,7 +1662,7 @@ class WinziOverlay:
         }
         if status not in labels:
             return
-        self._state = str(status)
+        self._set_state(str(status))
         self._title = labels[str(status)]
         if status == "thinking":
             self._detail = ""
@@ -740,14 +1687,29 @@ class WinziOverlay:
 
 
 def _set_dpi_awareness() -> None:
-    """Render at physical pixels so the overlay is not bitmap-stretched."""
+    """Render at physical pixels so the overlay is never bitmap-stretched."""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            fn = user32.SetProcessDpiAwarenessContext
+            fn.restype = wintypes.BOOL
+            fn.argtypes = [ctypes.c_void_p]
+            # PER_MONITOR_AWARE_V2 = -4
+            if fn(ctypes.c_void_p(-4)):
+                return
+    except Exception:
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
     except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 
 def main() -> int:
@@ -765,4 +1727,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
