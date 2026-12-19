@@ -5,7 +5,7 @@ import threading
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from desktop_server import APP_NAME, DesktopHTTPServer
 
@@ -196,6 +196,128 @@ class DesktopHTTPServerTests(unittest.TestCase):
 
         self.assertEqual(payload, {"ok": True})
         self.bridge.start_task.assert_called_once_with("Check disk space")
+
+    def test_conversation_and_mascot_settings_endpoints_are_forwarded(self):
+        snapshot = {
+            "ok": True,
+            "busy": False,
+            "messages": [{"id": "m1", "kind": "user", "text": "ciao"}],
+            "approval": None,
+            "mascot_settings": {
+                "interactive": True,
+                "autonomous": False,
+                "show_chat": True,
+                "always_on_top": True,
+            },
+        }
+        self.bridge.get_conversation_snapshot.return_value = snapshot
+        with urlopen(f"{self.url}/api/conversation", timeout=2) as response:
+            self.assertEqual(json.loads(response.read().decode("utf-8")), snapshot)
+
+        settings = snapshot["mascot_settings"]
+        self.bridge.get_mascot_settings.return_value = {"ok": True, "settings": settings}
+        with urlopen(f"{self.url}/api/settings/mascot", timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(payload, {"ok": True, "settings": settings})
+
+    def test_mascot_settings_update_is_forwarded_and_minimizes_new_autonomous_mode(self):
+        previous = {
+            "interactive": True,
+            "autonomous": False,
+            "show_chat": True,
+            "always_on_top": True,
+        }
+        updated = {**previous, "autonomous": True, "always_on_top": False}
+        self.bridge.get_mascot_settings.return_value = {"ok": True, "settings": previous}
+        self.bridge.set_mascot_settings.return_value = {"ok": True, "settings": updated}
+        body = json.dumps({"settings": {"autonomous": True, "always_on_top": False}}).encode("utf-8")
+        request = Request(
+            f"{self.url}/api/settings/mascot",
+            data=body,
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with patch("winzi_window.minimize_main_window", return_value=True) as minimize:
+            with urlopen(request, timeout=2) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(payload, {"ok": True, "settings": updated})
+        self.bridge.set_mascot_settings.assert_called_once_with(
+            {"autonomous": True, "always_on_top": False}
+        )
+        minimize.assert_called_once_with()
+
+    def test_mascot_settings_update_rejects_invalid_bridge_result(self):
+        self.bridge.get_mascot_settings.return_value = {"ok": True, "settings": {}}
+        self.bridge.set_mascot_settings.return_value = {"ok": False, "error": "non valide"}
+        body = json.dumps({"settings": {"interactive": "no"}}).encode("utf-8")
+        request = Request(
+            f"{self.url}/api/settings/mascot",
+            data=body,
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with patch("winzi_window.minimize_main_window") as minimize:
+            with urlopen(request, timeout=2) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        self.assertFalse(payload["ok"])
+        minimize.assert_not_called()
+
+    def test_show_main_window_endpoint_uses_window_helper(self):
+        with patch("winzi_window.show_main_window", return_value=True):
+            request = Request(
+                f"{self.url}/api/main-window/show",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "Origin": self.url},
+                method="POST",
+            )
+            with urlopen(request, timeout=2) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(payload, {"ok": True})
+
+    def test_explicit_exit_requests_force_shutdown(self):
+        self.server.request_force_shutdown = Mock()
+        request = Request(
+            f"{self.url}/api/app/exit",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(payload, {"ok": True})
+        self.server.request_force_shutdown.assert_called_once_with()
+
+    def test_autonomous_mode_keeps_managed_server_alive_without_windows(self):
+        self.server.managed = True
+        autonomous = {
+            "interactive": True,
+            "autonomous": True,
+            "show_chat": True,
+            "always_on_top": True,
+        }
+        self.bridge.get_mascot_settings.return_value = {"ok": True, "settings": autonomous}
+        self.server.add_presence()
+        self.server.remove_presence()
+        try:
+            self.assertIsNone(self.server._shutdown_timer)
+            self.assertFalse(self.server.stopping.is_set())
+        finally:
+            with self.server._presence_lock:
+                self.server._cancel_shutdown_timer()
+
+    def test_normal_mode_schedules_shutdown_when_last_window_closes(self):
+        self.server.managed = True
+        self.bridge.get_mascot_settings.return_value = {
+            "ok": True,
+            "settings": {"interactive": True, "autonomous": False},
+        }
+        self.server.add_presence()
+        self.server.remove_presence()
+        try:
+            self.assertIsNotNone(self.server._shutdown_timer)
+        finally:
+            with self.server._presence_lock:
+                self.server._cancel_shutdown_timer()
 
 
 if __name__ == "__main__":

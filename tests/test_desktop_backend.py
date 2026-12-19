@@ -246,5 +246,134 @@ class DesktopBridgeTests(unittest.TestCase):
         raise AssertionError(f"Timed out waiting for {event_type!r}: {collected!r}")
 
 
+class MascotConversationTests(unittest.TestCase):
+    def test_mascot_settings_defaults_validation_and_persistence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = Path(directory) / "settings.json"
+            with patch("desktop_backend.MODEL_SETTINGS_FILE", settings_path):
+                bridge = DesktopBridge()
+                self.assertEqual(
+                    bridge.get_status()["mascot_settings"],
+                    {
+                        "interactive": True,
+                        "autonomous": False,
+                        "show_chat": True,
+                        "always_on_top": True,
+                    },
+                )
+                self.assertFalse(bridge.set_mascot_settings({"interactive": "yes"})["ok"])
+                self.assertFalse(bridge.set_mascot_settings({"unknown": True})["ok"])
+                self.assertFalse(bridge.set_mascot_settings([])["ok"])
+                result = bridge.set_mascot_settings({
+                    "autonomous": True,
+                    "show_chat": False,
+                    "always_on_top": False,
+                })
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["settings"]["interactive"])
+                self.assertTrue(result["settings"]["autonomous"])
+                self.assertFalse(result["settings"]["show_chat"])
+                self.assertFalse(result["settings"]["always_on_top"])
+                events = bridge.poll_overlay_events()
+                self.assertIn(
+                    {"type": "mascot_settings", "settings": result["settings"]},
+                    events,
+                )
+                reloaded = DesktopBridge()
+        self.assertTrue(reloaded.get_status()["mascot_settings"]["autonomous"])
+        self.assertTrue(reloaded.get_status()["mascot_settings"]["interactive"])
+        self.assertFalse(reloaded.get_status()["mascot_settings"]["show_chat"])
+
+    def test_partial_settings_update_keeps_previous_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = Path(directory) / "settings.json"
+            with patch("desktop_backend.MODEL_SETTINGS_FILE", settings_path):
+                bridge = DesktopBridge()
+                self.assertTrue(bridge.set_mascot_settings({"show_chat": False})["ok"])
+                result = bridge.set_mascot_settings({"always_on_top": False})
+                self.assertTrue(result["settings"]["interactive"])
+                self.assertFalse(result["settings"]["show_chat"])
+                self.assertFalse(result["settings"]["always_on_top"])
+
+    def test_conversation_snapshot_tracks_user_assistant_and_results(self):
+        responses = [
+            json.dumps({
+                "message": "Controllo il disco.",
+                "action": {
+                    "type": "shell",
+                    "command": "Get-PSDrive C",
+                    "reason": "Check disk",
+                },
+            }),
+            json.dumps({"message": "Fatto.", "action": None}),
+        ]
+        bridge = DesktopBridge()
+        bridge._approval_levels = set()
+        with patch.object(engine, "OPENROUTER_API_KEY", "test-key"):
+            with patch.object(engine, "call_openrouter", side_effect=responses):
+                with patch.object(
+                    engine,
+                    "assess_command",
+                    return_value=engine.RiskAssessment("SAFE", []),
+                ):
+                    with patch.object(
+                        engine,
+                        "execute_shell_command",
+                        return_value=("output", "", 0, 0.1),
+                    ):
+                        with patch.object(engine, "add_to_history"):
+                            result = bridge.start_task("Quanto spazio libero c'è?")
+                        self.assertTrue(result["ok"])
+                        self.assertEqual(result["message"]["kind"], "user")
+                        events = DesktopBridgeTests._wait_for_event(bridge, "task_finished")
+        kinds = [event["message"]["kind"] for event in events if event["type"] == "conversation_message"]
+        self.assertEqual(kinds[0], "user")
+        self.assertIn("assistant", kinds)
+        self.assertIn("result", kinds)
+        snapshot = bridge.get_conversation_snapshot()
+        self.assertTrue(snapshot["ok"])
+        self.assertFalse(snapshot["busy"])
+        self.assertEqual(snapshot["messages"][0]["text"], "Quanto spazio libero c'è?")
+        self.assertTrue(any(message["kind"] == "result" for message in snapshot["messages"]))
+        self.assertEqual(snapshot["state"], "success")
+
+    def test_new_conversation_clears_snapshot_and_emits_reset(self):
+        bridge = DesktopBridge()
+        bridge._append_conversation_message({"kind": "user", "text": "ciao"})
+        bridge.poll_events()
+        bridge.poll_overlay_events()
+        self.assertEqual(bridge.new_conversation(), {"ok": True})
+        self.assertEqual(bridge.get_conversation_snapshot()["messages"], [])
+        self.assertEqual(bridge.poll_events(), [{"type": "conversation_reset"}])
+        self.assertEqual(bridge.poll_overlay_events(), [{"type": "conversation_reset"}])
+
+    def test_cancel_records_stopped_notice_and_snapshot_has_pending_approval(self):
+        bridge = DesktopBridge()
+        approval_event = threading.Event()
+        bridge._busy = True
+        bridge._cancel_event = threading.Event()
+        bridge._pending_approval = {
+            "id": "approval-id",
+            "command": "Remove-Item test.txt",
+            "approved": False,
+            "event": approval_event,
+            "reason": "Elimina un file",
+            "risk": "DANGEROUS",
+            "reasons": ["Irreversibile"],
+            "kind": "shell",
+        }
+        snapshot = bridge.get_conversation_snapshot()
+        self.assertEqual(snapshot["approval"]["id"], "approval-id")
+        self.assertEqual(snapshot["approval"]["risk"], "DANGEROUS")
+        self.assertEqual(bridge.cancel_task(), {"ok": True})
+        events = bridge.poll_overlay_events()
+        self.assertTrue(any(
+            event["type"] == "conversation_message"
+            and event["message"]["kind"] == "notice"
+            and event["message"]["text"] == "Attività fermata."
+            for event in events
+        ))
+
+
 if __name__ == "__main__":
     unittest.main()

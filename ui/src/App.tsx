@@ -5,10 +5,12 @@ import ModelSelector from "./ModelSelector";
 import type { MascotState, MascotVariant } from "./mascotState";
 import type { CatalogModel } from "./modelCatalog";
 import { desktopApi } from "./api";
+import type { ConversationMessage, MascotSettings } from "./api";
+type MessageId = string | number;
 type Message =
-  | { id: number; kind: "user" | "assistant" | "error" | "notice"; text: string }
+  | { id: MessageId; kind: "user" | "assistant" | "error" | "notice"; text: string }
   | {
-      id: number;
+      id: MessageId;
       kind: "result";
       command: string;
       stdout: string;
@@ -31,6 +33,35 @@ type NewMessage =
       imagePath?: string;
     };
 
+const DEFAULT_MASCOT_SETTINGS: MascotSettings = {
+  interactive: true,
+  autonomous: false,
+  show_chat: true,
+  always_on_top: true,
+};
+
+function mapServerMessage(message: ConversationMessage): Message {
+  const id = message.id || crypto.randomUUID();
+  if (message.kind === "result") {
+    return {
+      id,
+      kind: "result",
+      command: message.command ?? "",
+      stdout: message.stdout ?? "",
+      stderr: message.stderr ?? "",
+      code: message.code ?? 1,
+      duration: message.duration ?? 0,
+      image: message.imageUrl,
+      imagePath: message.imagePath,
+    };
+  }
+  return {
+    id,
+    kind: message.kind,
+    text: message.text ?? "",
+  };
+}
+
 interface Approval {
   id: string;
   command: string;
@@ -43,10 +74,10 @@ interface Approval {
 type ActivityStatus = "completed" | "failed" | "not-executed";
 
 interface ActivityStep {
-  id: number;
+  id: MessageId;
   title: string;
-  resultMessageId: number;
-  descriptionMessageId: number | null;
+  resultMessageId: MessageId;
+  descriptionMessageId: MessageId | null;
   status: ActivityStatus;
 }
 
@@ -104,7 +135,7 @@ function getActivitySteps(messages: Message[]): ActivityStep[] {
 
 const HISTORY_KEY = "winzi.conversations.v1";
 const SETTINGS_KEY = "winzi.settings.v1";
-const greeting: Message = { id: 1, kind: "assistant", text: "Ciao, sono Winzi! Cosa vuoi fare?" };
+const greeting: Message = { id: "greeting", kind: "assistant", text: "Ciao, sono Winzi! Cosa vuoi fare?" };
 const suggestedPrompts = [
   {
     title: "Controllare lo spazio libero",
@@ -249,6 +280,8 @@ function App() {
   const [modelCatalogStale, setModelCatalogStale] = useState(false);
   const [modelCatalogFetchedAt, setModelCatalogFetchedAt] = useState<string | null>(null);
   const [theme, setTheme] = useState<"light" | "dark">(initialSettings.current.theme);
+  const [mascotSettings, setMascotSettings] = useState<MascotSettings>(DEFAULT_MASCOT_SETTINGS);
+  const [mascotSaving, setMascotSaving] = useState(false);
   const [mascotState, setMascotState] = useState<MascotState>("idle");
   const [welcomeCopy, setWelcomeCopy] = useState(() => getWelcomeCopy("idle"));
   const [mascotVariant, setMascotVariant] = useState<MascotVariant | null>(null);
@@ -256,10 +289,79 @@ function App() {
   const [connectionMessage, setConnectionMessage] = useState("Connessione al motore…");
   const nextId = useRef(2);
   const messagesRef = useRef<HTMLDivElement>(null);
+  const conversationLoadedRef = useRef(false);
+  const readOnlyRef = useRef(readOnly);
+  const approvalsRef = useRef<Approval[]>(approvals);
+  const decidedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => { readOnlyRef.current = readOnly; }, [readOnly]);
+  useEffect(() => { approvalsRef.current = approvals; }, [approvals]);
 
   const addMessage = (message: NewMessage) => {
     const nextMessage: Message = { ...message, id: nextId.current++ };
     setMessages((current) => [...current, nextMessage]);
+  };
+
+  const appendServerMessages = (incoming: ConversationMessage[]) => {
+    if (!incoming.length) return;
+    setMessages((current) => {
+      const next = [...current];
+      const indexes = new Map<string, number>();
+      next.forEach((message, index) => indexes.set(String(message.id), index));
+      for (const raw of incoming) {
+        const mapped = mapServerMessage(raw);
+        const key = String(mapped.id);
+        const existing = indexes.get(key);
+        if (existing !== undefined) {
+          next[existing] = mapped;
+        } else {
+          indexes.set(key, next.length);
+          next.push(mapped);
+        }
+      }
+      return next;
+    });
+  };
+
+  const loadConversationSnapshot = async () => {
+    try {
+      const snapshot = await desktopApi.get_conversation();
+      if (!snapshot?.ok) return;
+      const mapped = Array.isArray(snapshot.messages)
+        ? snapshot.messages.map(mapServerMessage)
+        : [];
+      setMessages(mapped.length ? mapped : [greeting]);
+      setBusy(Boolean(snapshot.busy));
+      if (snapshot.mascot_settings) setMascotSettings(snapshot.mascot_settings);
+      if (snapshot.state) {
+        const allowed: MascotState[] = ["idle", "thinking", "acting", "success", "error"];
+        if (allowed.includes(snapshot.state as MascotState)) {
+          setStateWithVariant(snapshot.state as MascotState);
+        }
+      }
+      if (snapshot.approval) {
+        const approval: Approval = {
+          id: snapshot.approval.id ?? "",
+          command: snapshot.approval.command ?? "",
+          reason: snapshot.approval.reason ?? "",
+          risk: snapshot.approval.risk ?? "CAUTION",
+          reasons: snapshot.approval.reasons ?? [],
+          kind: snapshot.approval.kind ?? "shell",
+        };
+        setApprovals((current) =>
+          current.some((item) => item.id === approval.id)
+            ? current
+            : [...current, approval],
+        );
+      } else {
+        setApprovals([]);
+      }
+      setReadOnly(false);
+      readOnlyRef.current = false;
+      setActiveConversationId(crypto.randomUUID());
+    } catch {
+      // Keep the current view if the snapshot cannot be loaded yet.
+    }
   };
 
   const setStateWithVariant = (state: MascotState) => {
@@ -324,8 +426,20 @@ function App() {
             status.configured ? "Motore collegato" : "Configura la chiave API",
           );
         }
+        if (status.mascot_settings) setMascotSettings(status.mascot_settings);
         setBusy(status.busy);
         setConnectionError("");
+        if (!conversationLoadedRef.current) {
+          conversationLoadedRef.current = true;
+          try {
+            await desktopApi.poll_events();
+          } catch {
+            // Ignore stale events; the snapshot below carries the current state.
+          }
+          if (!active) return;
+          await loadConversationSnapshot();
+          if (!active) return;
+        }
         const events = await desktopApi.poll_events();
         if (!active) return;
         events.forEach((event) => {
@@ -338,9 +452,29 @@ function App() {
             ) {
               setStateWithVariant(event.status);
             }
-          } else if (event.type === "message" && event.text) {
-            addMessage({ kind: "assistant", text: event.text });
-            setStateWithVariant("speaking");
+          } else if (event.type === "conversation_message" && event.message) {
+            if (readOnlyRef.current) {
+              void loadConversationSnapshot();
+            } else {
+              appendServerMessages([event.message]);
+            }
+          } else if (event.type === "conversation_reset") {
+            nextId.current = 2;
+            decidedRef.current.clear();
+            setMessages((current) =>
+              current.length <= 1 && current[0]?.id === greeting.id
+                ? current
+                : [greeting],
+            );
+            setVisibleSuggestions(pickSuggestedPrompts());
+            setActiveConversationId(crypto.randomUUID());
+            setReadOnly(false);
+            readOnlyRef.current = false;
+            setApprovals([]);
+            setOpenPanel(null);
+            setStateWithVariant("idle");
+          } else if (event.type === "mascot_settings" && event.settings) {
+            setMascotSettings(event.settings);
           } else if (event.type === "approval") {
             const approval: Approval = {
               id: event.id ?? "",
@@ -350,30 +484,29 @@ function App() {
               reasons: event.reasons ?? [],
               kind: event.kind ?? "shell",
             };
-            setApprovals((current) => [...current, approval]);
+            setApprovals((current) =>
+              current.some((item) => item.id === approval.id)
+                ? current
+                : [...current, approval],
+            );
             setStateWithVariant("approval");
           } else if (event.type === "approval_decided") {
+            const handledHere = decidedRef.current.delete(event.id ?? "");
+            const hadApproval = approvalsRef.current.some(
+              (approval) => approval.id === event.id,
+            );
             setApprovals((current) => current.filter((approval) => approval.id !== event.id));
-          } else if (event.type === "command_result") {
-            addMessage({
-              kind: "result",
-              command: event.command ?? "",
-              stdout: event.stdout ?? "",
-              stderr: event.stderr ?? "",
-              code: event.code ?? 1,
-              duration: event.duration ?? 0,
-              image: event.imageUrl ?? event.image,
-              imagePath: event.imagePath,
-            });
-            setStateWithVariant(event.code === 0 ? "acting" : "error");
-          } else if (event.type === "notice" && event.text) {
-            addMessage({ kind: "notice", text: event.text });
-          } else if (event.type === "error" && event.text) {
-            addMessage({ kind: "error", text: event.text });
-            setStateWithVariant("error");
+            if (hadApproval && !handledHere) {
+              addMessage({
+                kind: "notice",
+                text: event.approved
+                  ? "Hai approvato il comando."
+                  : "Comando rifiutato. Non è stato eseguito.",
+              });
+              setStateWithVariant(event.approved ? "acting" : "thinking");
+            }
           } else if (event.type === "task_finished") {
             setBusy(false);
-            if (cancellingRef.current) addMessage({ kind: "notice", text: "Attività fermata." });
             cancellingRef.current = false;
             setCancelling(false);
             setApprovals([]);
@@ -391,7 +524,7 @@ function App() {
       }
     };
 
-    const timer = window.setInterval(() => void poll(), 2000);
+    const timer = window.setInterval(() => void poll(), 500);
     const presence = new EventSource("/api/presence");
     const notifyShutdown = () => {
       navigator.sendBeacon("/api/shutdown");
@@ -525,7 +658,6 @@ function App() {
     event.preventDefault();
     const prompt = draft.trim();
     if (!prompt || busy || readOnly) return;
-    addMessage({ kind: "user", text: prompt });
     setDraft("");
     setBusy(true);
     setStateWithVariant("thinking");
@@ -534,7 +666,9 @@ function App() {
       addMessage({ kind: "error", text: result.error ?? "Impossibile avviare la richiesta." });
       setBusy(false);
       setStateWithVariant("error");
+      return;
     }
+    if (result.message) appendServerMessages([result.message]);
   };
 
   const cancelTask = async () => {
@@ -558,6 +692,7 @@ function App() {
       });
       return;
     }
+    decidedRef.current.add(approval.id);
     setApprovals((current) => current.filter((item) => item.id !== approval.id));
     addMessage({
       kind: "notice",
@@ -578,9 +713,27 @@ function App() {
     setVisibleSuggestions(pickSuggestedPrompts());
     setActiveConversationId(crypto.randomUUID());
     setReadOnly(false);
+    readOnlyRef.current = false;
     setApprovals([]);
     setOpenPanel(null);
     setStateWithVariant("idle");
+  };
+
+  const updateMascotSetting = async (key: keyof MascotSettings, checked: boolean) => {
+    let next: MascotSettings = { ...mascotSettings, [key]: checked };
+    if (key === "autonomous" && checked) next.interactive = true;
+    if (key === "interactive" && !checked) next.autonomous = false;
+    setMascotSaving(true);
+    const result = await desktopApi.set_mascot_settings(next);
+    setMascotSaving(false);
+    if (!result.ok) {
+      addMessage({
+        kind: "error",
+        text: result.error ?? "Impossibile aggiornare le impostazioni della mascotte.",
+      });
+      return;
+    }
+    if (result.settings) setMascotSettings(result.settings);
   };
 
   return (
@@ -822,6 +975,46 @@ function App() {
               </div>
             ) : (
               <div className="settings-content">
+                <section className="settings-group mascot-settings">
+                  <h3>Mascotte</h3>
+                  <p>La mascotte flottante compare quando Winzi è ridotta a icona.</p>
+                  <label className="approval-option">
+                    <input
+                      type="checkbox"
+                      checked={mascotSettings.interactive}
+                      onChange={(event) => void updateMascotSetting("interactive", event.target.checked)}
+                      disabled={mascotSaving}
+                    />
+                    <span><strong>Abilita mascotte interattiva</strong><small>Chat, stop e doppio clic sulla mascotte</small></span>
+                  </label>
+                  <label className="approval-option">
+                    <input
+                      type="checkbox"
+                      checked={mascotSettings.autonomous}
+                      onChange={(event) => void updateMascotSetting("autonomous", event.target.checked)}
+                      disabled={mascotSaving}
+                    />
+                    <span><strong>Usa la mascotte come interfaccia principale</strong><small>Modalità autonoma: la finestra principale parte ridotta a icona</small></span>
+                  </label>
+                  <label className="approval-option">
+                    <input
+                      type="checkbox"
+                      checked={mascotSettings.show_chat}
+                      onChange={(event) => void updateMascotSetting("show_chat", event.target.checked)}
+                      disabled={mascotSaving}
+                    />
+                    <span><strong>Mostra la chat direttamente dalla mascotte</strong><small>Un clic sulla mascotte apre la chat compatta</small></span>
+                  </label>
+                  <label className="approval-option">
+                    <input
+                      type="checkbox"
+                      checked={mascotSettings.always_on_top}
+                      onChange={(event) => void updateMascotSetting("always_on_top", event.target.checked)}
+                      disabled={mascotSaving}
+                    />
+                    <span><strong>Mantieni la mascotte sempre in primo piano</strong><small>Resta sopra le altre finestre mentre è visibile</small></span>
+                  </label>
+                </section>
                 <section className="settings-group">
                   <h3>Aspetto</h3>
                   <button className="quiet-button" type="button" onClick={() => setTheme((current) => current === "light" ? "dark" : "light")}>
