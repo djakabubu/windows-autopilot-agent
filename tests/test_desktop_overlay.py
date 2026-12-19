@@ -401,5 +401,149 @@ class AnimationStateTests(unittest.TestCase):
         self.assertEqual(instance._short("abcdefghij", 5), "abcd…")
 
 
+class _FakeWindow:
+    def __init__(self) -> None:
+        self.actions: list[str] = []
+
+    def deiconify(self) -> None:
+        self.actions.append("deiconify")
+
+    def withdraw(self) -> None:
+        self.actions.append("withdraw")
+
+
+class MainWindowVisibilityTests(unittest.TestCase):
+    def _overlay(self) -> overlay.WinziOverlay:
+        instance = overlay.WinziOverlay()
+        instance._root = _FakeRoot()
+        instance._mascot = _FakeWindow()  # type: ignore[assignment]
+        instance._bubble = _FakeWindow()  # type: ignore[assignment]
+        return instance
+
+    def test_title_matcher_accepts_edge_app_title_and_browser_tabs(self) -> None:
+        for title in (
+            "Winzi",
+            " Winzi ",
+            "Winzi - Personal - Microsoft Edge",
+            "Winzi (1)",
+        ):
+            self.assertTrue(overlay._is_winzi_main_window_title(title), title)
+        for title in ("", "tk", "WinziApp", "Altro - Winzi", "Windows Autopilot"):
+            self.assertFalse(overlay._is_winzi_main_window_title(title), title)
+
+    def test_minimized_only_with_existing_iconic_winzi_windows(self) -> None:
+        self.assertFalse(overlay._main_window_minimized([]))
+        self.assertTrue(overlay._main_window_minimized([("Winzi", True)]))
+        self.assertFalse(overlay._main_window_minimized([("Winzi", False)]))
+        self.assertFalse(
+            overlay._main_window_minimized([("Winzi", True), ("Winzi - Edge", False)])
+        )
+
+    @unittest.skipIf(sys.platform == "win32", "Linux fallback check")
+    def test_window_detection_is_disabled_off_windows(self) -> None:
+        self.assertFalse(overlay._winzi_main_window_minimized())
+
+    def test_show_is_blocked_while_main_window_is_visible(self) -> None:
+        instance = self._overlay()
+        instance._minimized = False
+        instance._show()
+        self.assertFalse(instance._visible)
+        self.assertEqual(instance._mascot.actions, [])
+        self.assertEqual(instance._bubble.actions, [])
+
+    def test_transition_to_minimized_shows_mascot_only_without_approval(self) -> None:
+        instance = self._overlay()
+        calls: list[tuple[bool, bool]] = []
+
+        def record_show(click_through: bool = True, bubble: bool = True) -> None:
+            calls.append((click_through, bubble))
+
+        instance._show = record_show  # type: ignore[method-assign]
+        instance._apply_main_window_state(True)
+        self.assertTrue(instance._minimized)
+        self.assertEqual(calls, [(True, False)])
+        instance._apply_main_window_state(True)
+        self.assertEqual(calls, [(True, False)])
+
+    def test_transition_to_minimized_shows_approval_bubble(self) -> None:
+        instance = self._overlay()
+        instance._approval = {"id": "a1"}
+        calls: list[tuple[bool, bool]] = []
+
+        def record_show(click_through: bool = True, bubble: bool = True) -> None:
+            calls.append((click_through, bubble))
+
+        instance._show = record_show  # type: ignore[method-assign]
+        instance._apply_main_window_state(True)
+        self.assertEqual(calls, [(False, True)])
+
+    def test_restoring_main_window_hides_overlay(self) -> None:
+        instance = self._overlay()
+        instance._minimized = True
+        instance._visible = True
+        instance._bubble_visible = True
+        instance._apply_main_window_state(False)
+        self.assertFalse(instance._minimized)
+        self.assertFalse(instance._visible)
+        self.assertFalse(instance._bubble_visible)
+        self.assertEqual(instance._mascot.actions, ["withdraw"])
+        self.assertEqual(instance._bubble.actions, ["withdraw"])
+
+    def test_idle_hide_keeps_mascot_while_minimized_but_hides_bubble(self) -> None:
+        instance = self._overlay()
+        instance._minimized = True
+        instance._visible = True
+        instance._bubble_visible = True
+        instance._hide()
+        self.assertTrue(instance._visible)
+        self.assertFalse(instance._bubble_visible)
+        self.assertEqual(instance._mascot.actions, [])
+        self.assertEqual(instance._bubble.actions, ["withdraw"])
+
+    def test_idle_hide_removes_overlay_when_main_window_is_visible(self) -> None:
+        instance = self._overlay()
+        instance._minimized = False
+        instance._visible = True
+        instance._bubble_visible = True
+        instance._hide()
+        self.assertFalse(instance._visible)
+        self.assertEqual(instance._mascot.actions, ["withdraw"])
+        self.assertEqual(instance._bubble.actions, ["withdraw"])
+
+    def test_capture_finish_respects_main_window_state(self) -> None:
+        instance = self._overlay()
+        calls: list[tuple[bool, bool]] = []
+
+        def record_show(click_through: bool = True, bubble: bool = True) -> None:
+            calls.append((click_through, bubble))
+
+        instance._show = record_show  # type: ignore[method-assign]
+        instance._capturing = True
+        instance._end_capture()
+        self.assertEqual(calls, [])
+        instance._capturing = True
+        instance._minimized = True
+        instance._visible = False
+        instance._approval = None
+        instance._end_capture()
+        self.assertEqual(calls, [(True, False)])
+
+    def test_poll_reads_main_window_state_before_events(self) -> None:
+        instance = self._overlay()
+        applied: list[bool] = []
+        instance._apply_main_window_state = applied.append  # type: ignore[method-assign]
+        original_state = overlay._winzi_main_window_minimized
+        original_request = overlay._request_json
+        overlay._winzi_main_window_minimized = lambda: True  # type: ignore[assignment]
+        overlay._request_json = lambda path, body=None: []  # type: ignore[assignment]
+        try:
+            instance._poll()
+        finally:
+            overlay._winzi_main_window_minimized = original_state  # type: ignore[assignment]
+            overlay._request_json = original_request  # type: ignore[assignment]
+        self.assertEqual(applied, [True])
+        self.assertEqual(instance._root.scheduled[-1], (overlay.POLL_MS, instance._poll))
+
+
 if __name__ == "__main__":
     unittest.main()
