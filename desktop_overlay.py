@@ -7,7 +7,8 @@ Tk window that is click-through while Winzi only reports progress and accepts
 clicks only while an approval is pending. The bubble follows the mascot,
 flips above or below it when near a screen edge and stays inside the monitor's
 work area. Neither window activates itself, so focus stays on the window being
-automated.
+automated. The whole overlay is shown only while the Winzi main window is
+minimized, so the desktop mascot never duplicates the one inside the app.
 
 Runs as its own process (``python desktop_overlay.py``) and talks to the local
 desktop server over HTTP: it polls ``/api/overlay-events``, posts approval
@@ -28,7 +29,7 @@ import urllib.error
 import urllib.request
 from typing import Any, NamedTuple, Optional
 
-from computer_control import BITMAPINFO
+from computer_control import BITMAPINFO, _user32
 
 HOST = "127.0.0.1"
 PORT = 43127
@@ -38,6 +39,7 @@ FRAME_MS = 33  # ~30 fps: smooth motion without wasting CPU on a tiny overlay
 SERVER_WAIT_SECONDS = 30
 EDGE_RIGHT = 14
 EDGE_BOTTOM = 12  # gap from the monitor work area, not the raw screen edge
+MAIN_WINDOW_TITLE = "Winzi"
 
 MASCOT_SIZE = 120
 # Visual body bounds inside the 120 px canvas, used to point the bubble tail
@@ -869,6 +871,67 @@ def _server_ready() -> bool:
         return False
 
 
+# ----------------------------------------------------------- main window state
+
+def _is_winzi_main_window_title(title: str) -> bool:
+    """Match the Edge app title (``Winzi``) and browser-tab title fallbacks."""
+    text = title.strip()
+    if text == MAIN_WINDOW_TITLE:
+        return True
+    return (
+        text.startswith(f"{MAIN_WINDOW_TITLE} - ")
+        or text.startswith(f"{MAIN_WINDOW_TITLE} (")
+    )
+
+
+def _main_window_minimized(windows: list[tuple[str, bool]]) -> bool:
+    """Return True only when at least one Winzi main window exists and all are iconic.
+
+    ``windows`` contains ``(title, iconic)`` for every visible Winzi top-level
+    window found on the desktop.
+    """
+    return bool(windows) and all(iconic for _title, iconic in windows)
+
+
+def _winzi_main_window_minimized() -> bool:
+    """Detect whether the Winzi main window is minimized (iconic) on Windows.
+
+    The main window is the Microsoft Edge app window opened by ``winzi.pyw``
+    (title ``Winzi``); a browser tab opened as fallback is recognized too.
+    Hidden helper windows are ignored, and no matching window counts as not
+    minimized so the overlay stays hidden when the main window is closed.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = _user32()
+        windows: list[tuple[str, bool]] = []
+        callback_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, ctypes.c_void_p, wintypes.LPARAM,
+        )
+
+        def callback(hwnd: Any, _data: Any) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buffer = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buffer, length + 1)
+                title = buffer.value
+                if _is_winzi_main_window_title(title):
+                    windows.append((title, bool(user32.IsIconic(hwnd))))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(callback_type(callback), 0)
+        return _main_window_minimized(windows)
+    except Exception:
+        return False
+
+
 # ------------------------------------------------------------------ overlay
 
 class WinziOverlay:
@@ -891,6 +954,8 @@ class WinziOverlay:
         self._gaze_x = 0.0
         self._gaze_y = 0.0
         self._visible = False
+        self._bubble_visible = False
+        self._minimized = False
         self._capturing = False
         self._closing = False
         self._server_seen = False
@@ -1059,31 +1124,73 @@ class WinziOverlay:
 
     # ------------------------------------------------------------ windows
 
-    def _show(self, click_through: bool = True) -> None:
-        if self._capturing or self._closing:
+    def _show(self, click_through: bool = True, bubble: bool = True) -> None:
+        if self._capturing or self._closing or not self._minimized:
             return
         self._cancel_hide()
         self._visible = True
+        self._bubble_visible = bubble
         if self._layer is None or self._layer.size != self._size:
             if self._layer is not None:
                 self._layer.close()
             self._layer = _LayeredWindow(self._size)
         self._mascot.deiconify()
-        self._bubble.deiconify()
+        if bubble:
+            self._bubble.deiconify()
+        else:
+            self._bubble.withdraw()
         self._root.update_idletasks()
         _style_window(self._hwnd(self._mascot), layered=True, click_through=False)
-        _style_window(self._hwnd(self._bubble), layered=False, click_through=click_through)
-        self._layout()
+        if bubble:
+            _style_window(self._hwnd(self._bubble), layered=False, click_through=click_through)
+            self._layout()
         self._paint_mascot(force=True)
         self._start_animation()
 
     def _hide(self) -> None:
         self._hide_job = None
-        if self._approval is None:
-            self._visible = False
-            self._stop_animation()
-            self._mascot.withdraw()
-            self._bubble.withdraw()
+        if self._approval is not None:
+            return
+        if self._minimized:
+            # While Winzi is minimized the floating mascot stays on the
+            # desktop; only the speech bubble disappears when idle.
+            self._bubble_visible = False
+            try:
+                self._bubble.withdraw()
+            except Exception:
+                pass
+            return
+        self._hide_overlay()
+
+    def _hide_overlay(self) -> None:
+        self._cancel_hide()
+        self._visible = False
+        self._bubble_visible = False
+        self._drag = None
+        self._stop_animation()
+        for name in ("_mascot", "_bubble"):
+            window = getattr(self, name, None)
+            if window is None:
+                continue
+            try:
+                window.withdraw()
+            except Exception:
+                pass
+
+    def _apply_main_window_state(self, minimized: bool) -> None:
+        """Show the overlay only while the Winzi main window is minimized."""
+        if minimized == self._minimized:
+            return
+        self._minimized = minimized
+        if not minimized:
+            self._hide_overlay()
+            return
+        if self._capturing or self._closing:
+            return
+        if self._approval is not None:
+            self._show(click_through=False, bubble=True)
+        else:
+            self._show(click_through=True, bubble=False)
 
     def _hide_later(self) -> None:
         self._cancel_hide()
@@ -1552,16 +1659,31 @@ class WinziOverlay:
 
     def _end_capture(self) -> None:
         self._capturing = False
+        if not self._minimized or self._closing:
+            return
         if self._visible:
             self._sync_environment()
             self._last_frame_key = None
-            self._show(click_through=self._approval is None)
+            self._show(
+                click_through=self._approval is None,
+                bubble=self._bubble_visible,
+            )
+        else:
+            # Winzi may have been minimized while the capture was running.
+            self._show(
+                click_through=self._approval is None,
+                bubble=self._approval is not None,
+            )
 
     # ------------------------------------------------------------- events
 
     def _poll(self) -> None:
         if self._closing:
             return
+        try:
+            self._apply_main_window_state(_winzi_main_window_minimized())
+        except Exception:
+            pass
         try:
             events = _request_json("/api/overlay-events")
         except (OSError, ValueError, urllib.error.URLError):
