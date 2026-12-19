@@ -59,6 +59,19 @@ HIDE_DELAY_MS = 6000
 TRANSITION_SECONDS = 0.18
 BLINK_CLOSE_SECONDS = 0.07
 BLINK_OPEN_SECONDS = 0.09
+CLICK_MOVE_THRESHOLD = 4.0
+DOUBLE_CLICK_MS = 450
+DOUBLE_CLICK_DISTANCE = 6.0
+CHAT_WIDTH = 380
+CHAT_HEIGHT = 500
+CHAT_MARGIN = 8
+CHAT_HISTORY_LIMIT = 80
+DEFAULT_MASCOT_SETTINGS = {
+    "interactive": True,
+    "autonomous": False,
+    "show_chat": True,
+    "always_on_top": True,
+}
 
 CREAM = "#fffaf0"
 CREAM_EDGE = "#d9b779"
@@ -138,7 +151,9 @@ WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
-SWP_FLAGS = 0x0001 | 0x0002 | 0x0010 | 0x0020  # NOSIZE | NOMOVE | NOACTIVATE | FRAMECHANGED
+SWP_FLAGS = (
+    0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+)  # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
 ULW_ALPHA = 0x00000002
 AC_SRC_ALPHA = 0x01
 
@@ -601,8 +616,10 @@ class _LayeredWindow:
             pass
 
 
-def _style_window(hwnd: int, layered: bool, click_through: bool) -> None:
-    """Make a Tk toplevel non-activating and optionally click-through."""
+def _style_window(
+    hwnd: int, layered: bool, click_through: bool, no_activate: bool = True,
+) -> None:
+    """Make a Tk toplevel optionally non-activating and click-through."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     get_long = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
     set_long = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
@@ -610,7 +627,11 @@ def _style_window(hwnd: int, layered: bool, click_through: bool) -> None:
     get_long.restype = ctypes.c_ssize_t
     set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
     set_long.restype = ctypes.c_ssize_t
-    extended = get_long(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+    extended = get_long(hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW
+    if no_activate:
+        extended |= WS_EX_NOACTIVATE
+    else:
+        extended &= ~WS_EX_NOACTIVATE
     if layered:
         extended |= WS_EX_LAYERED
     if click_through:
@@ -621,7 +642,9 @@ def _style_window(hwnd: int, layered: bool, click_through: bool) -> None:
     user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(-1), 0, 0, 0, 0, SWP_FLAGS)
 
 
-def _win32_place_window(hwnd: int, x: int, y: int, width: int, height: int) -> bool:
+def _win32_place_window(
+    hwnd: int, x: int, y: int, width: int, height: int, topmost: bool = True,
+) -> bool:
     if sys.platform != "win32":
         return False
     try:
@@ -631,9 +654,10 @@ def _win32_place_window(hwnd: int, x: int, y: int, width: int, height: int) -> b
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, wintypes.UINT,
         ]
-        # HWND_TOPMOST (-1), SWP_NOACTIVATE (0x10)
+        # HWND_TOPMOST (-1) or HWND_NOTOPMOST (-2), SWP_NOACTIVATE (0x10)
+        insert_after = -1 if topmost else -2
         return bool(user32.SetWindowPos(
-            ctypes.c_void_p(hwnd), ctypes.c_void_p(-1),
+            ctypes.c_void_p(hwnd), ctypes.c_void_p(insert_after),
             int(x), int(y), int(width), int(height), 0x0010,
         ))
     except Exception:
@@ -722,12 +746,14 @@ def _dpi_to_scale(dpi: int) -> float:
     return _clamp(float(dpi) / 96.0, 0.5, 4.0)
 
 
-def _place_window(window: Any, x: int, y: int, width: int, height: int) -> None:
+def _place_window(
+    window: Any, x: int, y: int, width: int, height: int, topmost: bool = True,
+) -> None:
     """Place a Tk toplevel in physical pixels, supporting negative monitor coords."""
     if hasattr(window, "wm_frame"):
         try:
             hwnd = int(window.wm_frame(), 16)
-            if _win32_place_window(hwnd, x, y, width, height):
+            if _win32_place_window(hwnd, x, y, width, height, topmost=topmost):
                 return
         except Exception:
             pass
@@ -932,6 +958,180 @@ def _winzi_main_window_minimized() -> bool:
         return False
 
 
+def _winzi_main_window_present() -> bool:
+    """Return True when a Winzi main window exists, even if minimized."""
+    try:
+        import winzi_window
+
+        return winzi_window.main_window_present()
+    except Exception:
+        return False
+
+
+class InteractionTracker:
+    """Classify presses, drags, single clicks and double clicks on the mascot."""
+
+    def __init__(
+        self,
+        move_threshold: float = CLICK_MOVE_THRESHOLD,
+        double_click_ms: int = DOUBLE_CLICK_MS,
+        double_click_distance: float = DOUBLE_CLICK_DISTANCE,
+    ) -> None:
+        self.move_threshold = move_threshold
+        self.double_click_ms = double_click_ms
+        self.double_click_distance = double_click_distance
+        self._press_pos: Optional[tuple[float, float]] = None
+        self._moved = False
+        self._last_click_pos: Optional[tuple[float, float]] = None
+        self._last_click_time: Optional[float] = None
+
+    @property
+    def moved(self) -> bool:
+        return self._moved
+
+    def press(self, x: float, y: float, _time: float) -> None:
+        self._press_pos = (float(x), float(y))
+        self._moved = False
+
+    def move(self, x: float, y: float) -> bool:
+        if self._press_pos is None:
+            return False
+        if not self._moved:
+            dx = float(x) - self._press_pos[0]
+            dy = float(y) - self._press_pos[1]
+            if math.hypot(dx, dy) > self.move_threshold:
+                self._moved = True
+        return self._moved
+
+    def release(self, x: float, y: float, time: float) -> str:
+        """Return ``drag``, ``single``, ``double`` or ``none``."""
+        if self._press_pos is None:
+            return "none"
+        moved = self._moved
+        self._press_pos = None
+        self._moved = False
+        if moved:
+            self._last_click_pos = None
+            self._last_click_time = None
+            return "drag"
+        pos = (float(x), float(y))
+        if (
+            self._last_click_pos is not None
+            and self._last_click_time is not None
+            and (time - self._last_click_time) * 1000.0 <= self.double_click_ms
+            and math.hypot(
+                pos[0] - self._last_click_pos[0],
+                pos[1] - self._last_click_pos[1],
+            ) <= self.double_click_distance
+        ):
+            self._last_click_pos = None
+            self._last_click_time = None
+            return "double"
+        self._last_click_pos = pos
+        self._last_click_time = float(time)
+        return "single"
+
+
+def normalize_mascot_settings(
+    value: Any, base: Optional[dict[str, Any]] = None,
+) -> dict[str, bool]:
+    result = dict(DEFAULT_MASCOT_SETTINGS)
+    if isinstance(base, dict):
+        for key in DEFAULT_MASCOT_SETTINGS:
+            if isinstance(base.get(key), bool):
+                result[key] = bool(base[key])
+    if isinstance(value, dict):
+        for key in DEFAULT_MASCOT_SETTINGS:
+            if isinstance(value.get(key), bool):
+                result[key] = bool(value[key])
+    if result["autonomous"]:
+        result["interactive"] = True
+    return result
+
+
+def chat_window_size(
+    scale: float, work_area: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    u = _clamp(float(scale), 0.5, 4.0)
+    left, top, right, bottom = work_area
+    margin = max(2, int(round(CHAT_MARGIN * u)))
+    available_w = max(120, right - left - 2 * margin)
+    available_h = max(120, bottom - top - 2 * margin)
+    width = min(max(220, int(round(CHAT_WIDTH * u))), available_w)
+    height = min(max(220, int(round(CHAT_HEIGHT * u))), available_h)
+    return width, height
+
+
+def compute_chat_placement(
+    *,
+    mascot_center_x: float,
+    mascot_top: float,
+    mascot_bottom: float,
+    chat_width: int,
+    chat_height: int,
+    work_area: tuple[int, int, int, int],
+    margin: int,
+) -> tuple[int, int]:
+    placement = compute_bubble_placement(
+        mascot_center_x=mascot_center_x,
+        mascot_top=mascot_top,
+        mascot_bottom=mascot_bottom,
+        bubble_width=chat_width,
+        bubble_height=chat_height,
+        work_area=work_area,
+        margin=margin,
+        tail_inset=max(1, int(round(16))),
+        overlap=8,
+    )
+    return placement.x, placement.y
+
+
+def overlay_should_show(
+    minimized: bool, present: bool, autonomous: bool,
+) -> bool:
+    if minimized:
+        return True
+    return bool(autonomous and not present)
+
+
+def chat_transcript_entries(
+    messages: list[dict[str, Any]],
+) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for message in messages[-CHAT_HISTORY_LIMIT:]:
+        if not isinstance(message, dict):
+            continue
+        kind = str(message.get("kind") or "")
+        if kind == "user":
+            entries.append(("user", "Tu\n" + str(message.get("text") or "")))
+        elif kind == "assistant":
+            entries.append(("assistant", "Winzi\n" + str(message.get("text") or "")))
+        elif kind == "notice":
+            entries.append(("notice", str(message.get("text") or "")))
+        elif kind == "error":
+            entries.append(("error", "Errore\n" + str(message.get("text") or "")))
+        elif kind == "result":
+            code = message.get("code", 1)
+            heading = (
+                "Comando completato" if code == 0
+                else "Comando rifiutato" if code == 125
+                else "Comando non riuscito"
+            )
+            duration = float(message.get("duration") or 0.0)
+            parts = [f"{heading} · codice {code} · {duration:.1f} s"]
+            command = str(message.get("command") or "")
+            if command:
+                parts.append("$ " + command)
+            stdout = str(message.get("stdout") or "").strip()
+            stderr = str(message.get("stderr") or "").strip()
+            if stdout:
+                parts.append(stdout[:1200])
+            if stderr:
+                parts.append(stderr[:800])
+            entries.append(("result", "\n".join(parts)))
+    return entries
+
+
 # ------------------------------------------------------------------ overlay
 
 class WinziOverlay:
@@ -978,6 +1178,27 @@ class WinziOverlay:
         self._last_frame_key: Any = None
         self._last_frame_pixels: Optional[bytes] = None
         self._last_push: Optional[tuple[int, int, int]] = None
+        self._mascot_settings: dict[str, bool] = dict(DEFAULT_MASCOT_SETTINGS)
+        self._conversation: list[dict[str, Any]] = []
+        self._busy = False
+        self._deciding = False
+        self._cancelling = False
+        self._chat_open = False
+        self._chat_window: Any = None
+        self._chat_text: Any = None
+        self._chat_entry: Any = None
+        self._chat_status: Any = None
+        self._chat_dot: Any = None
+        self._chat_approval_frame: Any = None
+        self._chat_approval_label: Any = None
+        self._chat_buttons: dict[str, Any] = {}
+        self._chat_dirty = True
+        self._chat_notice = ""
+        self._interaction = InteractionTracker()
+        self._pending_click_job: Optional[str] = None
+        self._press_origin: Optional[tuple[float, float, int, int]] = None
+        self._drag_origin: Optional[tuple[int, int, float, float]] = None
+        self._menu: Any = None
 
     def run(self) -> None:
         import tkinter as tk
@@ -1003,6 +1224,7 @@ class WinziOverlay:
         self._mascot.bind("<ButtonPress-1>", self._on_press)
         self._mascot.bind("<B1-Motion>", self._on_drag)
         self._mascot.bind("<ButtonRelease-1>", self._on_release)
+        self._mascot.bind("<Button-3>", self._on_context_menu)
         self._mascot.withdraw()
 
         self._bubble = tk.Toplevel(root)
@@ -1030,6 +1252,8 @@ class WinziOverlay:
         self._bubble.withdraw()
 
         self._sync_environment(force=True)
+        self._build_chat_window(root)
+        self._load_initial_state()
         root.after(POLL_MS, self._poll)
         root.after(400, self._schedule_blink)
         root.mainloop()
@@ -1129,6 +1353,8 @@ class WinziOverlay:
             return
         self._cancel_hide()
         self._visible = True
+        topmost = bool(self._mascot_settings.get("always_on_top", True))
+        bubble = bool(bubble and not self._chat_open)
         self._bubble_visible = bubble
         if self._layer is None or self._layer.size != self._size:
             if self._layer is not None:
@@ -1140,16 +1366,37 @@ class WinziOverlay:
         else:
             self._bubble.withdraw()
         self._root.update_idletasks()
-        _style_window(self._hwnd(self._mascot), layered=True, click_through=False)
+        self._apply_topmost()
+        _style_window(
+            self._hwnd(self._mascot), layered=True, click_through=False,
+            no_activate=True,
+        )
         if bubble:
-            _style_window(self._hwnd(self._bubble), layered=False, click_through=click_through)
+            _style_window(
+                self._hwnd(self._bubble), layered=False,
+                click_through=click_through, no_activate=True,
+            )
             self._layout()
+        if self._chat_open:
+            self._show_chat_window()
+        elif self._chat_window is not None:
+            try:
+                self._chat_window.withdraw()
+            except Exception:
+                pass
         self._paint_mascot(force=True)
         self._start_animation()
 
     def _hide(self) -> None:
         self._hide_job = None
         if self._approval is not None:
+            return
+        if self._chat_open:
+            self._bubble_visible = False
+            try:
+                self._bubble.withdraw()
+            except Exception:
+                pass
             return
         if self._minimized:
             # While Winzi is minimized the floating mascot stays on the
@@ -1168,7 +1415,7 @@ class WinziOverlay:
         self._bubble_visible = False
         self._drag = None
         self._stop_animation()
-        for name in ("_mascot", "_bubble"):
+        for name in ("_mascot", "_bubble", "_chat_window"):
             window = getattr(self, name, None)
             if window is None:
                 continue
@@ -1194,6 +1441,8 @@ class WinziOverlay:
 
     def _hide_later(self) -> None:
         self._cancel_hide()
+        if self._chat_open:
+            return
         self._hide_job = self._root.after(HIDE_DELAY_MS, self._hide)
 
     def _cancel_hide(self) -> None:
@@ -1211,6 +1460,644 @@ class WinziOverlay:
         self._sync_environment()
         self._last_frame_key = None
         self._show(click_through)
+        if self._chat_open:
+            self._layout_chat()
+            self._render_chat()
+            self._refresh_chat_controls()
+
+    # ------------------------------------------------------- remote state
+
+    def _apply_topmost(self) -> None:
+        enabled = bool(self._mascot_settings.get("always_on_top", True))
+        for name in ("_mascot", "_bubble", "_chat_window"):
+            window = getattr(self, name, None)
+            if window is None:
+                continue
+            try:
+                window.attributes("-topmost", enabled)
+            except Exception:
+                pass
+
+    def _apply_mascot_settings(
+        self, value: Any, refresh: bool = True,
+    ) -> None:
+        self._mascot_settings = normalize_mascot_settings(
+            value, base=self._mascot_settings,
+        )
+        self._apply_topmost()
+        if (
+            not self._mascot_settings["interactive"]
+            or not self._mascot_settings["show_chat"]
+        ) and self._chat_open:
+            self._close_chat()
+        self._refresh_chat_controls()
+        if refresh and self._visible:
+            self._layout_chat()
+            self._layout()
+            self._paint_mascot(force=True)
+
+    def _load_initial_state(self) -> None:
+        try:
+            payload = _request_json("/api/conversation")
+            if isinstance(payload, dict):
+                self._apply_snapshot(payload)
+                return
+        except (OSError, ValueError, urllib.error.URLError):
+            pass
+        try:
+            status = _request_json("/api/status")
+            if isinstance(status, dict) and isinstance(status.get("mascot_settings"), dict):
+                self._apply_mascot_settings(status["mascot_settings"], refresh=False)
+        except (OSError, ValueError, urllib.error.URLError):
+            pass
+
+    def _sync_conversation_snapshot(self) -> None:
+        try:
+            payload = _request_json("/api/conversation")
+        except (OSError, ValueError, urllib.error.URLError):
+            return
+        if isinstance(payload, dict):
+            self._apply_snapshot(payload)
+
+    def _apply_snapshot(self, payload: dict[str, Any]) -> None:
+        if payload.get("ok") is False:
+            return
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            self._conversation = [
+                dict(message) for message in messages if isinstance(message, dict)
+            ]
+        if "busy" in payload:
+            self._busy = bool(payload.get("busy"))
+        approval = payload.get("approval")
+        self._approval = approval if isinstance(approval, dict) else None
+        state = payload.get("state")
+        if isinstance(state, str) and state:
+            self._set_state(state)
+        if isinstance(payload.get("mascot_settings"), dict):
+            self._apply_mascot_settings(payload["mascot_settings"], refresh=False)
+        self._chat_dirty = True
+        if self._chat_open:
+            self._render_chat()
+            self._refresh_chat_controls()
+        if self._visible:
+            self._layout()
+            self._paint_mascot(force=True)
+
+    def _apply_conversation_message(self, message: Any) -> None:
+        if not isinstance(message, dict):
+            return
+        message_id = str(message.get("id") or "")
+        if not message_id:
+            return
+        replaced = False
+        for index, existing in enumerate(self._conversation):
+            if str(existing.get("id") or "") == message_id:
+                self._conversation[index] = dict(message)
+                replaced = True
+                break
+        if not replaced:
+            self._conversation.append(dict(message))
+            if len(self._conversation) > 500:
+                del self._conversation[:-500]
+        self._chat_dirty = True
+        if self._chat_open:
+            self._render_chat()
+
+    def _apply_conversation_reset(self) -> None:
+        self._conversation = []
+        self._busy = False
+        self._approval = None
+        self._deciding = False
+        self._cancelling = False
+        self._chat_notice = ""
+        self._chat_dirty = True
+        if self._chat_open:
+            self._render_chat()
+            self._refresh_chat_controls()
+
+    def _append_local_notice(self, text: str, kind: str = "notice") -> None:
+        self._conversation.append({
+            "id": "local-" + format(random.getrandbits(48), "x"),
+            "kind": kind,
+            "text": text,
+        })
+        if len(self._conversation) > 500:
+            del self._conversation[:-500]
+        self._chat_dirty = True
+        if self._chat_open:
+            self._render_chat()
+
+    # ------------------------------------------------------------- chat UI
+
+    def _make_chat_button(
+        self, parent: Any, text: str, command: Any,
+        primary: bool = False, danger: bool = False,
+    ) -> Any:
+        import tkinter as tk
+
+        background = ACCENT if primary else (
+            "#f7e9e4" if danger else NEUTRAL_BUTTON
+        )
+        foreground = "#ffffff" if primary else (
+            "#9a4f3b" if danger else NEUTRAL_TEXT
+        )
+        return tk.Button(
+            parent,
+            text=text,
+            command=command,
+            font=self._fonts.get("button"),
+            bg=background,
+            fg=foreground,
+            activebackground=background,
+            activeforeground=foreground,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=9,
+            pady=4,
+            cursor="hand2",
+        )
+
+    def _build_chat_window(self, root: Any) -> None:
+        import tkinter as tk
+
+        chat = tk.Toplevel(root)
+        chat.overrideredirect(True)
+        chat.attributes("-topmost", bool(self._mascot_settings.get("always_on_top", True)))
+        chat.configure(bg=CREAM_EDGE)
+        chat.withdraw()
+
+        outer = tk.Frame(chat, bg=CREAM_EDGE)
+        outer.pack(fill="both", expand=True)
+        inner = tk.Frame(outer, bg=CREAM, padx=10, pady=8)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        header = tk.Frame(inner, bg=CREAM)
+        header.pack(fill="x", pady=(0, 6))
+        dot = tk.Label(
+            header, text="●", bg=CREAM, fg=ACCENT,
+            font=self._fonts.get("title"),
+        )
+        dot.pack(side="left")
+        tk.Label(
+            header, text="Winzi", bg=CREAM, fg=TEXT,
+            font=self._fonts.get("title"),
+        ).pack(side="left", padx=(4, 6))
+        status = tk.Label(
+            header, text="Pronta", bg=CREAM, fg=TEXT_SOFT,
+            font=self._fonts.get("body"), anchor="w",
+        )
+        status.pack(side="left", fill="x", expand=True)
+        actions = tk.Frame(header, bg=CREAM)
+        actions.pack(side="right")
+        exit_button = self._make_chat_button(
+            actions, "Esci", self._exit_app, danger=True,
+        )
+        close_button = self._make_chat_button(
+            actions, "×", self._close_chat,
+        )
+        close_button.pack(side="right")
+
+        message_frame = tk.Frame(inner, bg=CREAM)
+        message_frame.pack(fill="both", expand=True)
+        scrollbar = tk.Scrollbar(message_frame)
+        scrollbar.pack(side="right", fill="y")
+        text = tk.Text(
+            message_frame,
+            wrap="word",
+            state="disabled",
+            bg="#fffdf7",
+            fg=TEXT,
+            font=self._fonts.get("body"),
+            relief="flat",
+            highlightthickness=0,
+            padx=8,
+            pady=6,
+            height=14,
+            width=36,
+            cursor="xterm",
+            yscrollcommand=scrollbar.set,
+        )
+        text.pack(side="left", fill="both", expand=True)
+        scrollbar.configure(command=text.yview)
+        text.tag_configure("user", foreground="#7a4a18")
+        text.tag_configure("assistant", foreground=TEXT)
+        text.tag_configure("notice", foreground=TEXT_SOFT)
+        text.tag_configure("error", foreground="#9b3f31")
+        text.tag_configure("result", foreground="#4a3a28", font=self._fonts.get("code"))
+
+        approval_frame = tk.Frame(inner, bg=CODE_BG, padx=6, pady=5)
+        approval_label = tk.Label(
+            approval_frame, text="", bg=CODE_BG, fg=TEXT,
+            font=self._fonts.get("body"), anchor="w", justify="left",
+            wraplength=max(160, int(240 * self._scale)),
+        )
+        approval_label.pack(side="left", fill="x", expand=True)
+        approve_button = self._make_chat_button(
+            approval_frame, "Approva", lambda: self._decide(True), primary=True,
+        )
+        approve_button.pack(side="right", padx=(4, 0))
+        reject_button = self._make_chat_button(
+            approval_frame, "Rifiuta", lambda: self._decide(False),
+        )
+        reject_button.pack(side="right", padx=(4, 0))
+
+        footer = tk.Frame(inner, bg=CREAM)
+        footer.pack(fill="x", pady=(6, 0))
+        composer = tk.Frame(footer, bg=CREAM)
+        composer.pack(fill="x")
+        entry = tk.Entry(
+            composer,
+            font=self._fonts.get("body"),
+            bg="#ffffff",
+            fg=TEXT,
+            relief="solid",
+            bd=1,
+            insertbackground=TEXT,
+        )
+        entry.pack(side="left", fill="x", expand=True, ipady=4)
+        entry.bind("<Return>", self._chat_send)
+        send_button = self._make_chat_button(
+            composer, "Invia", self._chat_send, primary=True,
+        )
+        send_button.pack(side="right", padx=(5, 0))
+        controls = tk.Frame(footer, bg=CREAM)
+        controls.pack(fill="x", pady=(5, 0))
+        stop_button = self._make_chat_button(
+            controls, "Stop", self._chat_stop, danger=True,
+        )
+        stop_button.pack(side="left")
+        new_button = self._make_chat_button(
+            controls, "Nuova chat", self._chat_new,
+        )
+        new_button.pack(side="left", padx=(5, 0))
+        tip = tk.Label(
+            controls, text="Invio per spedire", bg=CREAM, fg=TEXT_SOFT,
+            font=self._fonts.get("body"),
+        )
+        tip.pack(side="right")
+
+        self._chat_window = chat
+        self._chat_text = text
+        self._chat_entry = entry
+        self._chat_status = status
+        self._chat_dot = dot
+        self._chat_approval_frame = approval_frame
+        self._chat_approval_label = approval_label
+        self._chat_exit_button = exit_button
+        self._chat_close_button = close_button
+        self._chat_buttons = {
+            "send": send_button,
+            "stop": stop_button,
+            "new": new_button,
+            "approve": approve_button,
+            "reject": reject_button,
+            "exit": exit_button,
+        }
+
+    def _show_chat_window(self) -> None:
+        chat = self._chat_window
+        if chat is None:
+            return
+        try:
+            chat.deiconify()
+            self._layout_chat()
+            _style_window(
+                self._hwnd(chat), layered=False, click_through=False,
+                no_activate=False,
+            )
+            self._apply_topmost()
+            self._render_chat()
+            self._refresh_chat_controls()
+        except Exception:
+            pass
+
+    def _layout_chat(self) -> None:
+        chat = self._chat_window
+        if chat is None:
+            return
+        work = self._work_area
+        width, height = chat_window_size(self._scale, work)
+        margin = max(2, int(round(CHAT_MARGIN * self._scale)))
+        u = self._scale or 1.0
+        x, y = compute_chat_placement(
+            mascot_center_x=self._mascot_x + MASCOT_CENTER_X * u,
+            mascot_top=self._mascot_y + MASCOT_TOP * u,
+            mascot_bottom=self._mascot_y + MASCOT_BOTTOM * u,
+            chat_width=width,
+            chat_height=height,
+            work_area=work,
+            margin=margin,
+        )
+        _place_window(
+            chat, x, y, width, height,
+            topmost=bool(self._mascot_settings.get("always_on_top", True)),
+        )
+
+    def _render_chat(self) -> None:
+        text = self._chat_text
+        if text is None:
+            return
+        try:
+            was_at_bottom = True
+            try:
+                first, last = text.yview()
+                was_at_bottom = last >= 0.999 or (first == 0.0 and last == 1.0)
+            except Exception:
+                pass
+            entries = chat_transcript_entries(self._conversation)
+            if not entries:
+                entries = [("notice", "Ciao, sono Winzi! Cosa vuoi fare?")]
+            if self._chat_notice:
+                entries.append(("error", self._chat_notice))
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            for tag, content in entries:
+                text.insert("end", content + "\n\n", (tag,))
+            text.configure(state="disabled")
+            if was_at_bottom:
+                text.see("end")
+            self._chat_dirty = False
+        except Exception:
+            pass
+
+    def _refresh_chat_controls(self) -> None:
+        if self._chat_window is None:
+            return
+        try:
+            if self._approval:
+                status_text = "Serve una conferma"
+            elif self._busy:
+                status_text = "Sto lavorando…"
+            elif self._state == "success":
+                status_text = "Fatto"
+            elif self._state == "error":
+                status_text = "Qualcosa non è andato"
+            elif self._title == "Attività fermata":
+                status_text = "Attività fermata"
+            else:
+                status_text = "Pronta"
+            if self._chat_status is not None:
+                self._chat_status.configure(text=status_text)
+            if self._chat_dot is not None:
+                self._chat_dot.configure(fg=self._status_color())
+            buttons = self._chat_buttons
+            if "send" in buttons:
+                buttons["send"].configure(
+                    state="disabled" if self._busy else "normal",
+                )
+            if "stop" in buttons:
+                buttons["stop"].configure(
+                    text="Interruzione…" if self._cancelling else "Stop",
+                    state="normal" if self._busy and not self._cancelling else "disabled",
+                )
+            if "new" in buttons:
+                buttons["new"].configure(
+                    state="disabled" if self._busy else "normal",
+                )
+            deciding = self._deciding
+            for name in ("approve", "reject"):
+                if name in buttons:
+                    buttons[name].configure(
+                        state="normal" if self._approval and not deciding else "disabled",
+                    )
+            exit_button = buttons.get("exit")
+            if exit_button is not None:
+                if self._mascot_settings.get("autonomous"):
+                    if not exit_button.winfo_ismapped():
+                        exit_button.pack(side="right", padx=(0, 4))
+                else:
+                    exit_button.pack_forget()
+            frame = self._chat_approval_frame
+            if frame is not None:
+                if self._approval:
+                    risk = str(self._approval.get("risk") or "CAUTION")
+                    reason = str(self._approval.get("reason") or "").strip()
+                    command = str(self._approval.get("command") or "")
+                    label = f"Conferma · rischio {risk}"
+                    if reason:
+                        label += f"\n{reason}"
+                    if command:
+                        label += f"\n{self._short(command, 120)}"
+                    if self._chat_approval_label is not None:
+                        self._chat_approval_label.configure(text=label)
+                    if not frame.winfo_ismapped():
+                        frame.pack(fill="x", pady=(6, 0))
+                else:
+                    frame.pack_forget()
+        except Exception:
+            pass
+
+    def _open_chat(self) -> None:
+        if (
+            not self._mascot_settings.get("interactive")
+            or not self._mascot_settings.get("show_chat")
+        ):
+            return
+        self._chat_open = True
+        self._bubble_visible = False
+        try:
+            self._bubble.withdraw()
+        except Exception:
+            pass
+        self._sync_conversation_snapshot()
+        self._show_chat_window()
+        try:
+            self._chat_window.focus_force()
+        except Exception:
+            pass
+        try:
+            self._chat_entry.focus_set()
+        except Exception:
+            pass
+
+    def _close_chat(self) -> None:
+        self._chat_open = False
+        if self._chat_window is not None:
+            try:
+                self._chat_window.withdraw()
+            except Exception:
+                pass
+        if self._visible:
+            self._refresh(click_through=self._approval is None)
+            if self._state in {"success", "error", "idle"} and self._approval is None:
+                self._hide_later()
+
+    def _toggle_chat(self) -> None:
+        if self._chat_open:
+            self._close_chat()
+        else:
+            self._open_chat()
+
+    def _chat_send(self, _event: Any = None) -> str:
+        if (
+            not self._mascot_settings.get("interactive")
+            or not self._mascot_settings.get("show_chat")
+            or self._chat_entry is None
+        ):
+            return "break"
+        prompt = str(self._chat_entry.get() or "").strip()
+        if not prompt:
+            self._chat_notice = "Scrivi una richiesta prima di inviarla."
+            self._render_chat()
+            return "break"
+        if self._busy:
+            self._chat_notice = "È già in corso una richiesta."
+            self._render_chat()
+            return "break"
+        self._chat_notice = ""
+        try:
+            result = _request_json("/api/task", {"prompt": prompt})
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._chat_notice = str(
+                (result or {}).get("error") or "Impossibile avviare la richiesta."
+            )
+            self._render_chat()
+            return "break"
+        try:
+            self._chat_entry.delete(0, "end")
+        except Exception:
+            pass
+        message = result.get("message")
+        if isinstance(message, dict):
+            self._apply_conversation_message(message)
+        self._busy = True
+        self._set_state("thinking")
+        self._title = "Sto ragionando"
+        self._detail = ""
+        self._chat_notice = ""
+        self._render_chat()
+        self._refresh_chat_controls()
+        if self._visible:
+            self._layout_chat()
+            self._paint_mascot(force=True)
+        try:
+            self._chat_entry.focus_set()
+        except Exception:
+            pass
+        return "break"
+
+    def _chat_stop(self) -> None:
+        if not self._busy or self._cancelling:
+            return
+        self._cancelling = True
+        self._chat_notice = ""
+        self._refresh_chat_controls()
+        try:
+            result = _request_json("/api/task/cancel", {})
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._cancelling = False
+            self._chat_notice = str(
+                (result or {}).get("error") or "Impossibile fermare l'attività."
+            )
+            self._render_chat()
+            self._refresh_chat_controls()
+
+    def _chat_new(self) -> None:
+        if self._busy:
+            self._chat_notice = "Attendi la fine dell'attività in corso."
+            self._render_chat()
+            return
+        self._chat_notice = ""
+        try:
+            result = _request_json("/api/conversation", {})
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._chat_notice = str(
+                (result or {}).get("error") or "Impossibile iniziare una nuova chat."
+            )
+            self._render_chat()
+            return
+        self._apply_conversation_reset()
+        self._refresh_chat_controls()
+        try:
+            self._chat_entry.focus_set()
+        except Exception:
+            pass
+
+    def _show_main_window(self) -> None:
+        try:
+            result = _request_json("/api/main-window/show", {})
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._detail = self._short(
+                str((result or {}).get("error") or "Impossibile aprire la finestra principale."),
+                200,
+            )
+            self._refresh()
+
+    def _exit_app(self) -> None:
+        try:
+            from tkinter import messagebox
+
+            confirmed = messagebox.askyesno(
+                "Chiudi Winzi",
+                "Chiudere Winzi, il server locale e la mascotte?",
+                parent=self._chat_window or self._root,
+            )
+            if not confirmed:
+                return
+        except Exception:
+            pass
+        try:
+            _request_json("/api/app/exit", {})
+        except (OSError, ValueError, urllib.error.URLError):
+            pass
+        self._closing = True
+        self._cancel_hide()
+        self._stop_animation()
+        if self._layer is not None:
+            self._layer.close()
+            self._layer = None
+        try:
+            self._root.destroy()
+        except Exception:
+            pass
+
+    def _on_context_menu(self, event: Any) -> None:
+        if not hasattr(self, "_root"):
+            return
+        interactive = bool(self._mascot_settings.get("interactive"))
+        if not interactive and not self._mascot_settings.get("autonomous"):
+            return
+        try:
+            import tkinter as tk
+
+            menu = tk.Menu(self._root, tearoff=0)
+            menu.add_command(
+                label="Apri finestra principale",
+                command=self._show_main_window,
+                state="normal" if interactive else "disabled",
+            )
+            if interactive:
+                menu.add_command(
+                    label="Chiudi chat" if self._chat_open else "Apri chat",
+                    command=self._toggle_chat,
+                    state=(
+                        "normal"
+                        if self._mascot_settings.get("show_chat")
+                        else "disabled"
+                    ),
+                )
+                menu.add_command(
+                    label="Nuova conversazione",
+                    command=self._chat_new,
+                    state="disabled" if self._busy else "normal",
+                )
+            if self._mascot_settings.get("autonomous"):
+                menu.add_separator()
+                menu.add_command(label="Esci da Winzi", command=self._exit_app)
+            self._menu = menu
+            menu.tk_popup(int(event.x_root), int(event.y_root))
+        except Exception:
+            pass
 
     # ---------------------------------------------------------- bubble UI
 
@@ -1316,7 +2203,10 @@ class WinziOverlay:
         canvas.tag_lower("bg")
         canvas.configure(width=width, height=total_h)
         self._bubble_total = total_h
-        _place_window(self._bubble, placement.x, placement.y, width, total_h)
+        _place_window(
+            self._bubble, placement.x, placement.y, width, total_h,
+            topmost=bool(self._mascot_settings.get("always_on_top", True)),
+        )
 
     def _effective_texts(self) -> tuple[str, str, str]:
         approval = self._approval or {}
@@ -1611,7 +2501,38 @@ class WinziOverlay:
 
     # -------------------------------------------------------------- drag
 
+    def _cancel_pending_click(self) -> None:
+        if self._pending_click_job is not None:
+            try:
+                self._root.after_cancel(self._pending_click_job)
+            except Exception:
+                pass
+            self._pending_click_job = None
+
+    def _run_pending_single_click(self) -> None:
+        self._pending_click_job = None
+        self._handle_single_click()
+
+    def _handle_single_click(self) -> None:
+        if (
+            not self._mascot_settings.get("interactive")
+            or not self._mascot_settings.get("show_chat")
+        ):
+            return
+        self._toggle_chat()
+
+    def _handle_double_click(self) -> None:
+        self._cancel_pending_click()
+        if not self._mascot_settings.get("interactive"):
+            return
+        self._show_main_window()
+
     def _on_press(self, event: Any) -> None:
+        self._interaction.press(event.x_root, event.y_root, time.monotonic())
+        self._drag_origin = (
+            int(self._mascot_x), int(self._mascot_y),
+            float(event.x_root), float(event.y_root),
+        )
         scale = self._scale or 1.0
         self._drag = (
             (event.x_root - self._mascot_x) / scale,
@@ -1619,22 +2540,49 @@ class WinziOverlay:
         )
 
     def _on_drag(self, event: Any) -> None:
-        if self._drag is None:
+        if self._drag is None or self._drag_origin is None:
+            return
+        if not self._interaction.move(event.x_root, event.y_root):
             return
         self._sync_environment(
             probe_x=event.x_root, probe_y=event.y_root, reposition=False,
         )
-        x = int(round(event.x_root - self._drag[0] * self._scale))
-        y = int(round(event.y_root - self._drag[1] * self._scale))
+        origin_x, origin_y, press_x, press_y = self._drag_origin
+        x = int(round(origin_x + (event.x_root - press_x)))
+        y = int(round(origin_y + (event.y_root - press_y)))
         self._mascot_x, self._mascot_y = clamp_mascot_position(
             x, y, self._size, self._work_area,
         )
         self._last_frame_key = None
         self._layout()
+        if self._chat_open:
+            self._layout_chat()
         self._paint_mascot(force=True)
 
-    def _on_release(self, _event: Any) -> None:
+    def _on_release(self, event: Any) -> None:
+        result = self._interaction.release(
+            event.x_root, event.y_root, time.monotonic(),
+        )
         self._drag = None
+        self._drag_origin = None
+        if result == "drag":
+            if self._visible:
+                self._sync_environment()
+                self._layout()
+                if self._chat_open:
+                    self._layout_chat()
+                self._paint_mascot(force=True)
+            return
+        if result == "single":
+            self._cancel_pending_click()
+            try:
+                self._pending_click_job = self._root.after(
+                    DOUBLE_CLICK_MS, self._run_pending_single_click,
+                )
+            except Exception:
+                self._pending_click_job = None
+        elif result == "double":
+            self._handle_double_click()
         if self._visible:
             self._sync_environment()
             self._layout()
@@ -1681,7 +2629,14 @@ class WinziOverlay:
         if self._closing:
             return
         try:
-            self._apply_main_window_state(_winzi_main_window_minimized())
+            minimized = _winzi_main_window_minimized()
+            if self._mascot_settings.get("autonomous") and not minimized:
+                try:
+                    present = _winzi_main_window_present()
+                except Exception:
+                    present = True
+                minimized = overlay_should_show(False, present, True)
+            self._apply_main_window_state(minimized)
         except Exception:
             pass
         try:
@@ -1709,6 +2664,8 @@ class WinziOverlay:
                         self._handle_event(event)
         if self._visible and not self._closing and self._sync_environment():
             self._layout()
+            if self._chat_open:
+                self._layout_chat()
             self._paint_mascot(force=True)
         try:
             self._root.after(POLL_MS, self._poll)
@@ -1717,7 +2674,13 @@ class WinziOverlay:
 
     def _handle_event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
-        if kind == "capture_starting":
+        if kind == "mascot_settings":
+            self._apply_mascot_settings(event.get("settings"))
+        elif kind == "conversation_message":
+            self._apply_conversation_message(event.get("message"))
+        elif kind == "conversation_reset":
+            self._apply_conversation_reset()
+        elif kind == "capture_starting":
             self._begin_capture()
         elif kind == "capture_finished":
             self._end_capture()
@@ -1731,6 +2694,7 @@ class WinziOverlay:
         elif kind == "approval":
             self._set_state("approval")
             self._approval = event
+            self._deciding = False
             risk = str(event.get("risk") or "CAUTION")
             self._title = "Serve la tua conferma"
             self._detail = f"Rischio {risk}: decidi tu prima che proceda."
@@ -1739,9 +2703,14 @@ class WinziOverlay:
             if self._approval and self._approval.get("id") == event.get("id"):
                 approved = bool(event.get("approved"))
                 self._approval = None
+                self._deciding = False
                 self._set_state("acting" if approved else "error")
                 self._title = "Conferma registrata" if approved else "Azione rifiutata"
                 self._detail = ""
+                self._append_local_notice(
+                    "Hai approvato il comando." if approved
+                    else "Comando rifiutato. Non è stato eseguito.",
+                )
                 self._refresh()
         elif kind == "command_result":
             code = event.get("code", 1)
@@ -1765,10 +2734,14 @@ class WinziOverlay:
             self._refresh()
         elif kind == "task_finished":
             self._approval = None
+            self._busy = False
+            self._cancelling = False
+            self._deciding = False
             if self._state not in {"success", "error"}:
                 self._set_state("success")
                 self._title = "Attività terminata"
             self._refresh()
+            self._refresh_chat_controls()
             self._hide_later()
 
     def _handle_status(self, event: dict[str, Any]) -> None:
@@ -1784,18 +2757,29 @@ class WinziOverlay:
         }
         if status not in labels:
             return
+        if status in {"thinking", "acting"}:
+            self._busy = True
+        elif status in {"success", "idle"}:
+            self._busy = False
+            self._cancelling = False
+            self._deciding = False
         self._set_state(str(status))
         self._title = labels[str(status)]
         if status == "thinking":
             self._detail = ""
+        if status == "idle":
+            self._detail = "Puoi avviare una nuova richiesta."
         self._refresh()
+        self._refresh_chat_controls()
         if status in {"success", "idle"}:
             self._hide_later()
 
     def _decide(self, approved: bool) -> None:
         approval = self._approval
-        if approval is None:
+        if approval is None or self._deciding:
             return
+        self._deciding = True
+        self._refresh_chat_controls()
         try:
             result = _request_json(
                 "/api/approval",
@@ -1803,9 +2787,15 @@ class WinziOverlay:
             )
         except (OSError, ValueError, urllib.error.URLError) as exc:
             result = {"ok": False, "error": str(exc)}
-        if not result.get("ok"):
-            self._detail = str(result.get("error") or "Impossibile inviare la decisione.")
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._deciding = False
+            self._detail = str(
+                (result or {}).get("error") or "Impossibile inviare la decisione."
+            )
+            self._chat_notice = self._detail
             self._refresh(click_through=False)
+            self._render_chat()
+            self._refresh_chat_controls()
 
 
 def _set_dpi_awareness() -> None:

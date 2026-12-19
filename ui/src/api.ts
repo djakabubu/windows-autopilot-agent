@@ -1,5 +1,43 @@
 import type { ModelCatalogResponse } from "./modelCatalog";
 
+export interface MascotSettings {
+  interactive: boolean;
+  autonomous: boolean;
+  show_chat: boolean;
+  always_on_top: boolean;
+}
+
+export interface ConversationMessage {
+  id: string;
+  kind: "user" | "assistant" | "error" | "notice" | "result";
+  text?: string;
+  command?: string;
+  stdout?: string;
+  stderr?: string;
+  code?: number;
+  duration?: number;
+  imageUrl?: string;
+  imagePath?: string;
+}
+
+export interface ConversationSnapshot {
+  ok: boolean;
+  busy: boolean;
+  state?: string;
+  messages: ConversationMessage[];
+  approval?: Approval | null;
+  mascot_settings: MascotSettings;
+}
+
+export interface Approval {
+  id: string;
+  command: string;
+  reason: string;
+  risk: string;
+  reasons: string[];
+  kind?: string;
+}
+
 export interface AgentEvent {
   type: string;
   status?: string;
@@ -18,11 +56,15 @@ export interface AgentEvent {
   image?: string;
   imageUrl?: string;
   imagePath?: string;
+  message?: ConversationMessage;
+  settings?: MascotSettings;
 }
 
 interface OperationResult {
   ok: boolean;
   error?: string;
+  message?: ConversationMessage;
+  settings?: MascotSettings;
 }
 
 interface DesktopStatus {
@@ -32,6 +74,7 @@ interface DesktopStatus {
   approval_levels: string[];
   computer_approval_levels: string[];
   vision_model: string;
+  mascot_settings: MascotSettings;
 }
 
 async function request<T>(path: string, body?: object): Promise<T> {
@@ -69,4 +112,7 @@ export const desktopApi = {
   set_computer_approval_levels: (levels: string[]) =>
     operation("/api/settings/computer-approvals", { levels }),
   set_model: (model: string) => operation("/api/settings/model", { model }),
+  get_conversation: () => request<ConversationSnapshot>("/api/conversation"),
+  set_mascot_settings: (settings: MascotSettings) =>
+    operation("/api/settings/mascot", { settings }),
 };

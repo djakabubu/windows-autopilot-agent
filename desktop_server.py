@@ -80,16 +80,39 @@ class DesktopHTTPServer(ThreadingHTTPServer):
             self._presence_count += 1
             self._cancel_shutdown_timer()
 
+    def _mascot_autonomous_enabled(self) -> bool:
+        try:
+            payload = self.bridge.get_mascot_settings()
+            if isinstance(payload, dict):
+                settings = payload.get("settings", payload)
+                return bool(settings.get("autonomous")) if isinstance(settings, dict) else False
+        except Exception:
+            pass
+        return False
+
     def remove_presence(self) -> None:
         with self._presence_lock:
             self._presence_count = max(0, self._presence_count - 1)
-            if self.managed and self._presence_count == 0:
+            if (
+                self.managed
+                and self._presence_count == 0
+                and not self._mascot_autonomous_enabled()
+            ):
                 self._schedule_shutdown(PRESENCE_GRACE_SECONDS)
 
     def request_shutdown(self) -> None:
         with self._presence_lock:
             if self.managed and self._presence_count <= 1:
                 self._schedule_shutdown(2)
+
+    def request_force_shutdown(self) -> None:
+        """Explicit exit requested from Winzi (autonomous mascot menu/button)."""
+        with self._presence_lock:
+            self._cancel_shutdown_timer()
+            self.stopping.set()
+        timer = threading.Timer(0.05, self.shutdown)
+        timer.daemon = True
+        timer.start()
 
     def _cancel_shutdown_timer(self) -> None:
         if self._shutdown_timer:
@@ -107,6 +130,8 @@ class DesktopHTTPServer(ThreadingHTTPServer):
         with self._presence_lock:
             self._shutdown_timer = None
             if not self.managed or self._presence_count:
+                return
+            if self._mascot_autonomous_enabled():
                 return
             self.stopping.set()
         self.shutdown()
@@ -145,6 +170,10 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.server.bridge.poll_events())
         elif route == "/api/overlay-events":
             self._send_json(200, self.server.bridge.poll_overlay_events())
+        elif route == "/api/conversation":
+            self._send_json(200, self.server.bridge.get_conversation_snapshot())
+        elif route == "/api/settings/mascot":
+            self._send_json(200, self.server.bridge.get_mascot_settings())
         elif route == "/api/presence":
             self._stream_presence()
         elif route.startswith("/api/screenshot/"):
@@ -203,6 +232,10 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self.server.request_shutdown()
             self._send_json(200, {"ok": True})
             return
+        if route == "/api/app/exit":
+            self.server.request_force_shutdown()
+            self._send_json(200, {"ok": True})
+            return
 
         try:
             payload = self._read_json()
@@ -227,6 +260,46 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 )
             elif route == "/api/settings/model":
                 result = self.server.bridge.set_model(payload.get("model"))
+            elif route == "/api/settings/mascot":
+                settings = payload.get("settings")
+                if not isinstance(settings, dict):
+                    settings = {
+                        key: value
+                        for key, value in payload.items()
+                        if key != "settings"
+                    }
+                previous: dict[str, Any] = {}
+                try:
+                    current = self.server.bridge.get_mascot_settings()
+                    if isinstance(current, dict) and isinstance(current.get("settings"), dict):
+                        previous = current["settings"]
+                except Exception:
+                    previous = {}
+                result = self.server.bridge.set_mascot_settings(settings)
+                if (
+                    isinstance(result, dict)
+                    and result.get("ok")
+                    and isinstance(result.get("settings"), dict)
+                    and result["settings"].get("autonomous")
+                    and not previous.get("autonomous")
+                ):
+                    try:
+                        import winzi_window
+
+                        winzi_window.minimize_main_window()
+                    except Exception:
+                        pass
+            elif route == "/api/main-window/show":
+                try:
+                    import winzi_window
+
+                    shown = bool(winzi_window.show_main_window())
+                except Exception as exc:
+                    result = {"ok": False, "error": str(exc)}
+                else:
+                    result = {"ok": shown}
+                    if not shown:
+                        result["error"] = "Non è stato possibile aprire la finestra principale."
             else:
                 self._send_json(404, {"ok": False, "error": "Endpoint non trovato."})
                 return
@@ -403,7 +476,7 @@ def run_server(managed: bool) -> None:
             )
         except Exception:
             write_error_log("Could not start Winzi status overlay", traceback.format_exc())
-    if managed:
+    if managed and not server._mascot_autonomous_enabled():
         server._schedule_shutdown(STARTUP_GRACE_SECONDS)
     try:
         server.serve_forever(poll_interval=0.25)

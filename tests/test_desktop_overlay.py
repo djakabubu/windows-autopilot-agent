@@ -545,5 +545,193 @@ class MainWindowVisibilityTests(unittest.TestCase):
         self.assertEqual(instance._root.scheduled[-1], (overlay.POLL_MS, instance._poll))
 
 
+class InteractionAndChatHelperTests(unittest.TestCase):
+    def test_interaction_tracker_distinguishes_click_double_click_and_drag(self):
+        tracker = overlay.InteractionTracker(
+            move_threshold=4, double_click_ms=300, double_click_distance=6,
+        )
+        tracker.press(100, 100, 0.0)
+        self.assertEqual(tracker.release(101, 101, 0.05), "single")
+        tracker.press(101, 101, 0.1)
+        self.assertEqual(tracker.release(102, 101, 0.15), "double")
+
+        tracker.press(100, 100, 1.0)
+        self.assertFalse(tracker.move(102, 101))
+        self.assertEqual(tracker.release(102, 101, 1.05), "single")
+
+        tracker.press(100, 100, 2.0)
+        self.assertTrue(tracker.move(120, 100))
+        self.assertEqual(tracker.release(120, 100, 2.05), "drag")
+        tracker.press(120, 100, 2.1)
+        self.assertFalse(tracker.move(121, 100))
+        self.assertEqual(tracker.release(121, 100, 2.15), "single")
+
+    def test_mascot_settings_normalization_enforces_autonomous_interactive(self):
+        self.assertEqual(
+            overlay.normalize_mascot_settings({"autonomous": True, "interactive": False}),
+            {
+                "interactive": True,
+                "autonomous": True,
+                "show_chat": True,
+                "always_on_top": True,
+            },
+        )
+        self.assertEqual(
+            overlay.normalize_mascot_settings(
+                {"always_on_top": False},
+                base={"interactive": False, "show_chat": False},
+            ),
+            {
+                "interactive": False,
+                "autonomous": False,
+                "show_chat": False,
+                "always_on_top": False,
+            },
+        )
+
+    def test_overlay_visibility_respects_minimized_and_autonomous_rules(self):
+        self.assertTrue(overlay.overlay_should_show(True, True, False))
+        self.assertFalse(overlay.overlay_should_show(False, True, True))
+        self.assertFalse(overlay.overlay_should_show(False, False, False))
+        self.assertTrue(overlay.overlay_should_show(False, False, True))
+
+    def test_chat_window_stays_inside_work_area_and_negative_monitor(self):
+        for work in ((0, 0, 1920, 1080), (-1920, 0, 0, 1040), (0, 0, 360, 320)):
+            width, height = overlay.chat_window_size(1.0, work)
+            left, top, right, bottom = work
+            self.assertLessEqual(width, right - left)
+            self.assertLessEqual(height, bottom - top)
+            for mascot_x in (left, (left + right) // 2, right - 120):
+                x, y = overlay.compute_chat_placement(
+                    mascot_center_x=mascot_x + 47,
+                    mascot_top=top + 4,
+                    mascot_bottom=bottom - 20,
+                    chat_width=width,
+                    chat_height=height,
+                    work_area=work,
+                    margin=8,
+                )
+                self.assertGreaterEqual(x, left + 8 - 1)
+                self.assertLessEqual(x + width, right - 8 + 1)
+                self.assertGreaterEqual(y, top + 8 - 1)
+                self.assertLessEqual(y + height, bottom - 8 + 1)
+
+    def test_chat_transcript_formats_all_message_kinds(self):
+        entries = overlay.chat_transcript_entries([
+            {"id": "1", "kind": "user", "text": "Ciao"},
+            {"id": "2", "kind": "assistant", "text": "Come posso aiutarti?"},
+            {"id": "3", "kind": "notice", "text": "Attività fermata."},
+            {"id": "4", "kind": "error", "text": "Errore di rete"},
+            {
+                "id": "5",
+                "kind": "result",
+                "command": "Get-Date",
+                "stdout": "2026",
+                "stderr": "",
+                "code": 0,
+                "duration": 1.2,
+            },
+        ])
+        self.assertEqual([tag for tag, _text in entries], [
+            "user", "assistant", "notice", "error", "result",
+        ])
+        self.assertIn("Tu\nCiao", entries[0][1])
+        self.assertIn("Winzi\nCome posso aiutarti?", entries[1][1])
+        self.assertEqual(entries[2][1], "Attività fermata.")
+        self.assertIn("Errore\nErrore di rete", entries[3][1])
+        self.assertIn("Comando completato", entries[4][1])
+        self.assertIn("Get-Date", entries[4][1])
+        self.assertIn("2026", entries[4][1])
+
+    def test_overlay_applies_settings_and_syncs_conversation_events(self):
+        instance = overlay.WinziOverlay()
+        root = _FakeRoot()
+        instance._root = root
+        instance._visible = False
+        instance._minimized = True
+        instance._chat_open = False
+        instance._refresh = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        instance._apply_mascot_settings(
+            {"interactive": False, "autonomous": False, "show_chat": False, "always_on_top": False}
+        )
+        self.assertFalse(instance._mascot_settings["always_on_top"])
+        instance._handle_event({"type": "conversation_message", "message": {"id": "m1", "kind": "user", "text": "ciao"}})
+        instance._handle_event({"type": "conversation_message", "message": {"id": "m1", "kind": "user", "text": "ciao aggiornato"}})
+        self.assertEqual(len(instance._conversation), 1)
+        self.assertEqual(instance._conversation[0]["text"], "ciao aggiornato")
+        instance._handle_event({"type": "conversation_reset"})
+        self.assertEqual(instance._conversation, [])
+        instance._busy = True
+        instance._handle_event({"type": "conversation_message", "message": {"id": "m2", "kind": "result", "command": "x", "code": 0}})
+        self.assertEqual(instance._conversation[-1]["kind"], "result")
+
+    def test_status_event_updates_busy_and_chat_controls(self):
+        instance = overlay.WinziOverlay()
+        instance._root = _FakeRoot()
+        instance._visible = True
+        instance._minimized = True
+        instance._refresh = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        instance._handle_event({"type": "status", "status": "acting", "step": 1, "max_steps": 5})
+        self.assertTrue(instance._busy)
+        self.assertEqual(instance._state, "acting")
+        instance._handle_event({"type": "status", "status": "idle"})
+        self.assertFalse(instance._busy)
+        self.assertEqual(instance._title, "Attività fermata")
+
+    def test_poll_shows_mascot_when_main_window_closed_in_autonomous_mode(self):
+        instance = overlay.WinziOverlay()
+        instance._root = _FakeRoot()
+        instance._mascot_settings["autonomous"] = True
+        applied: list[bool] = []
+        instance._apply_main_window_state = applied.append  # type: ignore[method-assign]
+        original_min = overlay._winzi_main_window_minimized
+        original_present = overlay._winzi_main_window_present
+        original_request = overlay._request_json
+        overlay._winzi_main_window_minimized = lambda: False  # type: ignore[assignment]
+        overlay._winzi_main_window_present = lambda: False  # type: ignore[assignment]
+        overlay._request_json = lambda path, body=None: []  # type: ignore[assignment]
+        try:
+            instance._poll()
+        finally:
+            overlay._winzi_main_window_minimized = original_min  # type: ignore[assignment]
+            overlay._winzi_main_window_present = original_present  # type: ignore[assignment]
+            overlay._request_json = original_request  # type: ignore[assignment]
+        self.assertEqual(applied, [True])
+
+    def test_disabled_interactive_mode_ignores_single_and_double_clicks(self):
+        instance = overlay.WinziOverlay()
+        instance._mascot_settings["interactive"] = False
+        instance._toggle_chat = lambda: (_ for _ in ()).throw(AssertionError("chat opened"))  # type: ignore[method-assign]
+        instance._show_main_window = lambda: (_ for _ in ()).throw(AssertionError("window opened"))  # type: ignore[method-assign]
+        instance._handle_single_click()
+        instance._handle_double_click()
+
+    def test_decide_ignores_duplicate_and_allows_retry_after_error(self):
+        instance = overlay.WinziOverlay()
+        instance._root = _FakeRoot()
+        instance._visible = True
+        instance._minimized = True
+        instance._refresh = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        instance._approval = {"id": "a1", "command": "x", "risk": "CAUTION"}
+        calls: list[tuple[str, object]] = []
+        original = overlay._request_json
+        def fake_request(path, body=None):
+            calls.append((path, body))
+            return {"ok": True}
+        overlay._request_json = fake_request  # type: ignore[assignment]
+        try:
+            instance._decide(True)
+            instance._decide(False)
+        finally:
+            overlay._request_json = original  # type: ignore[assignment]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "/api/approval")
+        self.assertEqual(calls[0][1], {"approvalId": "a1", "approved": True})
+        self.assertTrue(instance._deciding)
+        instance._handle_event({"type": "approval_decided", "id": "a1", "approved": True})
+        self.assertIsNone(instance._approval)
+        self.assertFalse(instance._deciding)
+
+
 if __name__ == "__main__":
     unittest.main()
