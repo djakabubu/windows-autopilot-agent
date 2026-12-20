@@ -235,6 +235,21 @@ def _wait_for_server(server_process: subprocess.Popen[bytes]) -> bool:
     return False
 
 
+def _saved_mascot_autonomous() -> bool:
+    """Read the persisted mascot settings without importing the agent engine."""
+    try:
+        settings_path = (
+            Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+            / "WindowsAutopilotAgent"
+            / "settings.json"
+        )
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+        mascot = data.get("mascot") if isinstance(data, dict) else None
+        return isinstance(mascot, dict) and mascot.get("autonomous") is True
+    except (OSError, ValueError):
+        return False
+
+
 def _find_edge() -> Optional[Path]:
     roots = [
         os.environ.get("ProgramFiles(x86)"),
@@ -340,7 +355,8 @@ def launch() -> None:
             )
             return
 
-    _open_app_window()
+    if not _saved_mascot_autonomous():
+        _open_app_window()
 
 
 def main() -> None:

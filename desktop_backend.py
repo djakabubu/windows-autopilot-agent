@@ -37,6 +37,12 @@ OVERLAY_SETTLE_SECONDS = 0.15
 
 DEFAULT_APPROVAL_LEVELS = ["SAFE", "CAUTION", "DANGEROUS"]
 ALLOWED_LEVELS = {"SAFE", "CAUTION", "DANGEROUS"}
+DEFAULT_MASCOT_SETTINGS = {
+    "interactive": True,
+    "autonomous": False,
+    "show_chat": True,
+    "always_on_top": True,
+}
 
 
 def _load_settings() -> dict[str, Any]:
@@ -77,6 +83,62 @@ def save_model(model: str) -> bool:
         return False
 
 
+def normalize_mascot_settings(
+    value: Any,
+    base: Optional[dict[str, Any]] = None,
+    strict: bool = False,
+) -> Optional[dict[str, bool]]:
+    """Validate and complete mascot settings; invalid updates return None."""
+    result: dict[str, bool] = dict(DEFAULT_MASCOT_SETTINGS)
+    if isinstance(base, dict):
+        for key in DEFAULT_MASCOT_SETTINGS:
+            if isinstance(base.get(key), bool):
+                result[key] = bool(base[key])
+    if value is None:
+        return result
+    if not isinstance(value, dict):
+        return None if strict else result
+    for key, item in value.items():
+        if key not in DEFAULT_MASCOT_SETTINGS:
+            if strict:
+                return None
+            continue
+        if not isinstance(item, bool):
+            if strict:
+                return None
+            continue
+        result[key] = item
+    if result["autonomous"]:
+        result["interactive"] = True
+    return result
+
+
+def load_mascot_settings() -> dict[str, bool]:
+    return normalize_mascot_settings(_load_settings().get("mascot")) or dict(
+        DEFAULT_MASCOT_SETTINGS
+    )
+
+
+def save_mascot_settings(settings: dict[str, bool]) -> bool:
+    try:
+        MODEL_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = _load_settings()
+        data["mascot"] = normalize_mascot_settings(settings) or dict(
+            DEFAULT_MASCOT_SETTINGS
+        )
+        MODEL_SETTINGS_FILE.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return True
+    except OSError:
+        return False
+
+
+def mascot_autonomous_enabled() -> bool:
+    return bool(load_mascot_settings()["autonomous"])
+
+
 class DesktopBridge:
     """Expose a small, approval-gated API to the embedded React application."""
 
@@ -85,12 +147,15 @@ class DesktopBridge:
         self._overlay_events: queue.Queue[dict[str, Any]] = queue.Queue()
         self._overlay_hidden = threading.Event()
         self._overlay_seen_at = 0.0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._busy = False
+        self._task_state = "idle"
         self._cancel_event: Optional[threading.Event] = None
         self._pending_approval: Optional[dict[str, Any]] = None
         self._messages = [{"role": "system", "content": engine.build_system_prompt()}]
+        self._conversation: list[dict[str, Any]] = []
         self._model = load_saved_model()
+        self._mascot_settings = load_mascot_settings()
         self._model_catalog = openrouter_models.ModelCatalog(MODEL_CATALOG_FILE)
         self._approval_levels = set(DEFAULT_APPROVAL_LEVELS)
         self._computer_approval_levels = set(DEFAULT_APPROVAL_LEVELS)
@@ -104,6 +169,7 @@ class DesktopBridge:
                 "approval_levels": sorted(self._approval_levels),
                 "computer_approval_levels": sorted(self._computer_approval_levels),
                 "vision_model": engine.VISION_MODEL,
+                "mascot_settings": dict(self._mascot_settings),
             }
 
     def set_approval_levels(self, levels: Any) -> dict[str, Any]:
@@ -139,6 +205,52 @@ class DesktopBridge:
                 return {"ok": False, "error": "Impossibile salvare il modello nelle impostazioni locali."}
             self._model = selected_model
         return {"ok": True}
+
+    def get_mascot_settings(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "ok": True,
+                "settings": dict(self._mascot_settings),
+            }
+
+    def set_mascot_settings(self, value: Any) -> dict[str, Any]:
+        with self._lock:
+            updated = normalize_mascot_settings(
+                value, base=self._mascot_settings, strict=True,
+            )
+            if updated is None:
+                return {"ok": False, "error": "Impostazioni della mascotte non valide."}
+            if not save_mascot_settings(updated):
+                return {
+                    "ok": False,
+                    "error": "Impossibile salvare le impostazioni della mascotte.",
+                }
+            self._mascot_settings = updated
+            self._log_activity("mascot_settings", settings=dict(updated))
+        self._emit({"type": "mascot_settings", "settings": dict(updated)})
+        return {"ok": True, "settings": dict(updated)}
+
+    def get_conversation_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            pending = self._pending_approval
+            approval = None
+            if pending:
+                approval = {
+                    "id": pending.get("id", ""),
+                    "command": pending.get("command", ""),
+                    "reason": pending.get("reason", ""),
+                    "risk": pending.get("risk", "CAUTION"),
+                    "reasons": list(pending.get("reasons") or []),
+                    "kind": pending.get("kind", "shell"),
+                }
+            return {
+                "ok": True,
+                "busy": self._busy,
+                "messages": [dict(message) for message in self._conversation],
+                "approval": approval,
+                "state": self._task_state,
+                "mascot_settings": dict(self._mascot_settings),
+            }
 
     def get_models(
         self,
@@ -219,10 +331,15 @@ class DesktopBridge:
             if self._busy:
                 return {"ok": False, "error": "È già in corso una richiesta."}
             self._busy = True
+            self._task_state = "thinking"
             self._cancel_event = threading.Event()
             approval_levels = set(self._approval_levels)
             computer_approval_levels = set(self._computer_approval_levels)
             self._log_activity("user_request", text=request)
+            user_message = self._append_conversation_message(
+                {"kind": "user", "text": request}
+            )
+            self._emit({"type": "conversation_message", "message": user_message})
             worker = threading.Thread(
                 target=self._run_task,
                 args=(
@@ -237,7 +354,7 @@ class DesktopBridge:
             worker.start()
 
         engine.add_to_history(request)
-        return {"ok": True}
+        return {"ok": True, "message": user_message}
 
     def respond_to_approval(self, approval_id: str, approved: bool) -> dict[str, Any]:
         with self._lock:
@@ -267,17 +384,31 @@ class DesktopBridge:
             self._messages = [
                 {"role": "system", "content": engine.build_system_prompt()}
             ]
+            self._conversation = []
+        self._emit({"type": "conversation_reset"})
         return {"ok": True}
 
     def cancel_task(self) -> dict[str, Any]:
+        pending_id: Optional[str] = None
         with self._lock:
             if not self._busy or not self._cancel_event:
                 return {"ok": False, "error": "Non c'è nessuna attività da fermare."}
             self._cancel_event.set()
             if self._pending_approval:
+                pending_id = str(self._pending_approval.get("id") or "")
                 self._pending_approval["approved"] = False
                 self._pending_approval["event"].set()
             self._log_activity("task_cancelled")
+            stopped_message = self._append_conversation_message(
+                {"kind": "notice", "text": "Attività fermata."}
+            )
+        if pending_id:
+            self._emit({
+                "type": "approval_decided",
+                "id": pending_id,
+                "approved": False,
+            })
+        self._emit({"type": "conversation_message", "message": stopped_message})
         return {"ok": True}
 
     def shutdown(self) -> None:
@@ -288,6 +419,21 @@ class DesktopBridge:
                 self._pending_approval["approved"] = False
                 self._pending_approval["event"].set()
 
+    def _append_conversation_message(self, message: dict[str, Any]) -> dict[str, Any]:
+        """Store one UI-visible message and return it (caller emits the event)."""
+        record = dict(message)
+        record.setdefault("id", uuid.uuid4().hex)
+        with self._lock:
+            self._conversation.append(record)
+            if len(self._conversation) > 500:
+                del self._conversation[:-500]
+        return record
+
+    def _record_message(self, message: dict[str, Any]) -> dict[str, Any]:
+        record = self._append_conversation_message(message)
+        self._emit({"type": "conversation_message", "message": record})
+        return record
+
     def _log_activity(self, event: str, **details: Any) -> None:
         write_activity_log({
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -297,6 +443,19 @@ class DesktopBridge:
         })
 
     def _emit(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind == "status":
+            status = event.get("status")
+            if status in {"thinking", "acting", "success", "idle"}:
+                self._task_state = str(status)
+        elif kind == "approval":
+            self._task_state = "approval"
+        elif kind == "approval_decided":
+            self._task_state = "acting" if event.get("approved") else "error"
+        elif kind in {"message", "notice"}:
+            self._task_state = "speaking"
+        elif kind == "error":
+            self._task_state = "error"
         self._events.put(event)
         self._overlay_events.put(event)
 
@@ -355,6 +514,10 @@ class DesktopBridge:
                         "event": approval_event,
                         "approved": False,
                         "command": event["command"],
+                        "reason": event.get("reason", ""),
+                        "risk": event.get("level", "CAUTION"),
+                        "reasons": list(event.get("reasons") or []),
+                        "kind": event.get("kind", "shell"),
                     }
                     with self._lock:
                         self._pending_approval = pending
@@ -379,7 +542,9 @@ class DesktopBridge:
                 elif event_type == "capture_finished":
                     self.end_screen_capture()
                 elif event_type == "assistant":
-                    self._emit({"type": "message", "text": event["message"]})
+                    text = event["message"]
+                    self._record_message({"kind": "assistant", "text": text})
+                    self._emit({"type": "message", "text": text})
                 elif event_type == "command_result":
                     self._log_activity(
                         "command_result",
@@ -396,18 +561,37 @@ class DesktopBridge:
                         payload["imageUrl"] = (
                             "/api/screenshot/" + os.path.basename(str(image_path))
                         )
+                    recorded = {
+                        "kind": "result",
+                        "command": payload.get("command", ""),
+                        "stdout": payload.get("stdout", ""),
+                        "stderr": payload.get("stderr", ""),
+                        "code": payload.get("code", 1),
+                        "duration": payload.get("duration", 0.0),
+                    }
+                    if payload.get("imageUrl"):
+                        recorded["imageUrl"] = payload["imageUrl"]
+                    if payload.get("imagePath"):
+                        recorded["imagePath"] = payload["imagePath"]
+                    self._record_message(recorded)
                     self._emit(payload)
+                elif event_type == "notice":
+                    text = str(event.get("text") or "")
+                    if text:
+                        self._record_message({"kind": "notice", "text": text})
+                        self._emit({"type": "notice", "text": text})
                 elif event_type == "step_limit":
-                    self._emit({
-                        "type": "notice",
-                        "text": (
-                            f"Raggiunto il limite di {event['max_steps']} passaggi. "
-                            "L'attività è stata fermata in modo sicuro."
-                        ),
-                    })
+                    text = (
+                        f"Raggiunto il limite di {event['max_steps']} passaggi. "
+                        "L'attività è stata fermata in modo sicuro."
+                    )
+                    self._record_message({"kind": "notice", "text": text})
+                    self._emit({"type": "notice", "text": text})
                     decision = "stop"
                 elif event_type == "error":
-                    self._emit({"type": "error", "text": event["message"]})
+                    text = str(event.get("message") or "")
+                    self._record_message({"kind": "error", "text": text})
+                    self._emit({"type": "error", "text": text})
                 elif event_type == "complete":
                     self._emit({"type": "status", "status": "success"})
                 elif event_type == "stopped":
@@ -419,10 +603,9 @@ class DesktopBridge:
         except engine.TaskCancelled:
             self._emit({"type": "status", "status": "idle"})
         except Exception as exc:
-            self._emit({
-                "type": "error",
-                "text": f"Errore imprevisto del backend: {exc}",
-            })
+            text = f"Errore imprevisto del backend: {exc}"
+            self._record_message({"kind": "error", "text": text})
+            self._emit({"type": "error", "text": text})
         finally:
             with self._lock:
                 if self._pending_approval:
