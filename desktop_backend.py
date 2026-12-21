@@ -43,6 +43,70 @@ DEFAULT_MASCOT_SETTINGS = {
     "show_chat": True,
     "always_on_top": True,
 }
+DEFAULT_PERSONALITY_ID = "default"
+PERSONALITY_NAME_MAX_LENGTH = 40
+PERSONALITY_INSTRUCTIONS_MAX_LENGTH = 2000
+PERSONALITY_MAX_CUSTOM = 20
+PERSONALITY_PRESETS: tuple[dict[str, str], ...] = (
+    {
+        "id": "default",
+        "name": "Predefinita",
+        "description": "Il comportamento di oggi, diretta e concisa.",
+        "instructions": "",
+    },
+    {
+        "id": "child",
+        "name": "Bambini",
+        "description": (
+            "Frasi brevi e parole semplici, tono incoraggiante, ogni termine "
+            "tecnico spiegato con un esempio quotidiano."
+        ),
+        "instructions": (
+            "Parla come faresti con un bambino: usa frasi brevi e parole "
+            "semplici, con un tono incoraggiante. Spiega ogni termine tecnico "
+            "con un esempio quotidiano. Evita dettagli spaventosi. Scrivi i "
+            "messaggi per l'utente in italiano."
+        ),
+    },
+    {
+        "id": "teacher",
+        "name": "Insegnante passo passo",
+        "description": (
+            "Annuncia il passo e il perché, spiega ogni risultato e chiude con "
+            "un riepilogo."
+        ),
+        "instructions": (
+            "Comportati come un insegnante che spiega passo passo: annuncia il "
+            "passaggio che stai per fare e perché, dopo ogni risultato spiega "
+            "che cosa è successo, procedi un passo alla volta eseguendo una "
+            "sola azione per risposta e chiudi con un riepilogo semplice e "
+            "comprensibile. Scrivi i messaggi per l'utente in italiano."
+        ),
+    },
+    {
+        "id": "friendly",
+        "name": "Amichevole",
+        "description": (
+            "Tono caloroso e colloquiale, linguaggio semplice, sempre concisa."
+        ),
+        "instructions": (
+            "Usa un tono caloroso e colloquiale, con un linguaggio semplice e "
+            "un breve incoraggiamento, restando sempre concisa. Scrivi i "
+            "messaggi per l'utente in italiano."
+        ),
+    },
+    {
+        "id": "concise",
+        "name": "Conciso",
+        "description": "Poche parole, elenchi brevi, nessun convenevole.",
+        "instructions": (
+            "Usa poche parole: elenchi brevi, nessun convenevole, solo quello "
+            "che serve. Scrivi i messaggi per l'utente in italiano."
+        ),
+    },
+)
+_PRESET_IDS = {preset["id"] for preset in PERSONALITY_PRESETS}
+_PRESET_NAMES = {preset["name"].casefold() for preset in PERSONALITY_PRESETS}
 
 
 def _load_settings() -> dict[str, Any]:
@@ -139,6 +203,199 @@ def mascot_autonomous_enabled() -> bool:
     return bool(load_mascot_settings()["autonomous"])
 
 
+def _empty_personality() -> dict[str, Any]:
+    return {"selected": DEFAULT_PERSONALITY_ID, "custom": []}
+
+
+def _valid_custom_profile_id(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or len(candidate) > 64:
+        return None
+    if not all(char.isalnum() or char in "-_" for char in candidate):
+        return None
+    if candidate in _PRESET_IDS:
+        return None
+    return candidate
+
+
+def _normalize_personality(
+    value: Any,
+    strict: bool = False,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Validate personality settings.
+
+    In strict mode (API updates) every problem is returned as a clear Italian
+    error message. In non-strict mode (loading the file) invalid entries are
+    dropped and a missing or unusable selection falls back to the default.
+    """
+    if value is None:
+        if strict:
+            return None, "Dati della personalità non validi."
+        return _empty_personality(), None
+    if not isinstance(value, dict):
+        if strict:
+            return None, "Dati della personalità non validi."
+        return _empty_personality(), None
+
+    raw_custom = value.get("custom", [])
+    if raw_custom is None:
+        raw_custom = []
+    if not isinstance(raw_custom, list):
+        if strict:
+            return None, "Elenco delle personalità personalizzate non valido."
+        raw_custom = []
+    if strict and len(raw_custom) > PERSONALITY_MAX_CUSTOM:
+        return None, (
+            f"Puoi creare al massimo {PERSONALITY_MAX_CUSTOM} personalità personalizzate."
+        )
+
+    custom: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    seen_ids: set[str] = set()
+    reserved_names = _PRESET_NAMES | {preset_id.casefold() for preset_id in _PRESET_IDS}
+    for item in raw_custom:
+        if len(custom) >= PERSONALITY_MAX_CUSTOM:
+            break
+        if not isinstance(item, dict):
+            if strict:
+                return None, "Profilo di personalità non valido."
+            continue
+        raw_name = item.get("name")
+        raw_instructions = item.get("instructions")
+        if not isinstance(raw_name, str) or not isinstance(raw_instructions, str):
+            if strict:
+                return None, "Nome e istruzioni della personalità sono obbligatori."
+            continue
+        name = raw_name.strip()
+        instructions = raw_instructions.strip()
+        if not name:
+            if strict:
+                return None, "Il nome della personalità è obbligatorio."
+            continue
+        if len(name) > PERSONALITY_NAME_MAX_LENGTH:
+            if strict:
+                return None, (
+                    "Il nome della personalità è troppo lungo "
+                    f"(massimo {PERSONALITY_NAME_MAX_LENGTH} caratteri)."
+                )
+            continue
+        if name.casefold() in reserved_names:
+            if strict:
+                return None, (
+                    f"«{name}» è il nome di una personalità preimpostata: "
+                    "scegli un altro nome."
+                )
+            continue
+        if name.casefold() in seen_names:
+            if strict:
+                return None, f"Esiste già una personalità chiamata «{name}»."
+            continue
+        if not instructions:
+            if strict:
+                return None, "Le istruzioni della personalità sono obbligatorie."
+            continue
+        if len(instructions) > PERSONALITY_INSTRUCTIONS_MAX_LENGTH:
+            if strict:
+                return None, (
+                    "Le istruzioni sono troppo lunghe "
+                    f"(massimo {PERSONALITY_INSTRUCTIONS_MAX_LENGTH} caratteri)."
+                )
+            continue
+
+        raw_id = item.get("id")
+        candidate_id = _valid_custom_profile_id(raw_id)
+        if candidate_id is None or candidate_id in seen_ids:
+            if strict and raw_id not in (None, ""):
+                return None, "Identificativo del profilo personalizzato non valido."
+            candidate_id = uuid.uuid4().hex
+            while candidate_id in seen_ids:
+                candidate_id = uuid.uuid4().hex
+
+        seen_names.add(name.casefold())
+        seen_ids.add(candidate_id)
+        custom.append({
+            "id": candidate_id,
+            "name": name,
+            "instructions": instructions,
+        })
+
+    raw_selected = value.get("selected")
+    selected = raw_selected.strip() if isinstance(raw_selected, str) else ""
+    if selected not in (_PRESET_IDS | seen_ids):
+        selected = DEFAULT_PERSONALITY_ID
+    return {"selected": selected, "custom": custom}, None
+
+
+def load_personality() -> dict[str, Any]:
+    state, _ = _normalize_personality(
+        _load_settings().get("personality"), strict=False,
+    )
+    return state or _empty_personality()
+
+
+def save_personality(state: dict[str, Any]) -> bool:
+    temp_file: Optional[Path] = None
+    try:
+        MODEL_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = _load_settings()
+        data["personality"] = {
+            "selected": state.get("selected", DEFAULT_PERSONALITY_ID),
+            "custom": [dict(profile) for profile in state.get("custom", [])],
+        }
+        temp_file = MODEL_SETTINGS_FILE.with_name(
+            f".{MODEL_SETTINGS_FILE.name}.{uuid.uuid4().hex}.tmp"
+        )
+        temp_file.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(temp_file, MODEL_SETTINGS_FILE)
+        return True
+    except OSError:
+        if temp_file is not None:
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
+def personality_instructions(state: dict[str, Any]) -> Optional[str]:
+    selected = state.get("selected")
+    if selected == DEFAULT_PERSONALITY_ID:
+        return None
+    for preset in PERSONALITY_PRESETS:
+        if preset["id"] == selected:
+            return preset["instructions"] or None
+    for profile in state.get("custom") or []:
+        if profile.get("id") == selected:
+            return str(profile.get("instructions") or "") or None
+    return None
+
+
+def personality_payload(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "selected": state.get("selected", DEFAULT_PERSONALITY_ID),
+        "custom": [dict(profile) for profile in state.get("custom", [])],
+        "presets": [
+            {
+                "id": preset["id"],
+                "name": preset["name"],
+                "description": preset["description"],
+                "instructions": preset["instructions"],
+            }
+            for preset in PERSONALITY_PRESETS
+        ],
+        "limits": {
+            "name_max_length": PERSONALITY_NAME_MAX_LENGTH,
+            "instructions_max_length": PERSONALITY_INSTRUCTIONS_MAX_LENGTH,
+            "max_custom": PERSONALITY_MAX_CUSTOM,
+        },
+    }
+
+
 class DesktopBridge:
     """Expose a small, approval-gated API to the embedded React application."""
 
@@ -152,7 +409,15 @@ class DesktopBridge:
         self._task_state = "idle"
         self._cancel_event: Optional[threading.Event] = None
         self._pending_approval: Optional[dict[str, Any]] = None
-        self._messages = [{"role": "system", "content": engine.build_system_prompt()}]
+        self._personality = load_personality()
+        self._messages = [
+            {
+                "role": "system",
+                "content": engine.build_system_prompt(
+                    personality=personality_instructions(self._personality)
+                ),
+            }
+        ]
         self._conversation: list[dict[str, Any]] = []
         self._model = load_saved_model()
         self._mascot_settings = load_mascot_settings()
@@ -170,6 +435,7 @@ class DesktopBridge:
                 "computer_approval_levels": sorted(self._computer_approval_levels),
                 "vision_model": engine.VISION_MODEL,
                 "mascot_settings": dict(self._mascot_settings),
+                "personality": self._personality["selected"],
             }
 
     def set_approval_levels(self, levels: Any) -> dict[str, Any]:
@@ -229,6 +495,51 @@ class DesktopBridge:
             self._log_activity("mascot_settings", settings=dict(updated))
         self._emit({"type": "mascot_settings", "settings": dict(updated)})
         return {"ok": True, "settings": dict(updated)}
+
+    def get_personality(self) -> dict[str, Any]:
+        with self._lock:
+            return {"ok": True, **personality_payload(self._personality)}
+
+    def set_personality(self, value: Any) -> dict[str, Any]:
+        if isinstance(value, dict) and isinstance(value.get("personality"), dict):
+            value = value["personality"]
+        normalized, error = _normalize_personality(value, strict=True)
+        if normalized is None:
+            return {
+                "ok": False,
+                "error": error or "Impostazioni della personalità non valide.",
+            }
+        with self._lock:
+            if self._busy:
+                return {
+                    "ok": False,
+                    "error": "Non puoi cambiare personalità durante un'attività.",
+                }
+            if not save_personality(normalized):
+                return {
+                    "ok": False,
+                    "error": "Impossibile salvare la personalità nelle impostazioni locali.",
+                }
+            self._personality = normalized
+            self._apply_personality_prompt()
+            self._log_activity(
+                "personality_changed",
+                selected=normalized["selected"],
+                custom_count=len(normalized["custom"]),
+            )
+            payload = personality_payload(normalized)
+        self._emit({"type": "personality_settings", "personality": payload})
+        return {"ok": True, **payload}
+
+    def _apply_personality_prompt(self) -> None:
+        """Rebuild the system message in place, keeping the conversation."""
+        prompt = engine.build_system_prompt(
+            personality=personality_instructions(self._personality)
+        )
+        if self._messages and isinstance(self._messages[0], dict):
+            self._messages[0]["content"] = prompt
+        else:
+            self._messages = [{"role": "system", "content": prompt}]
 
     def get_conversation_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -382,7 +693,12 @@ class DesktopBridge:
             if self._busy:
                 return {"ok": False, "error": "Attendi la fine dell'attività in corso."}
             self._messages = [
-                {"role": "system", "content": engine.build_system_prompt()}
+                {
+                    "role": "system",
+                    "content": engine.build_system_prompt(
+                        personality=personality_instructions(self._personality)
+                    ),
+                }
             ]
             self._conversation = []
         self._emit({"type": "conversation_reset"})

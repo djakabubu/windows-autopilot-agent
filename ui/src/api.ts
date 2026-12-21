@@ -7,6 +7,33 @@ export interface MascotSettings {
   always_on_top: boolean;
 }
 
+export interface PersonalityPreset {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+}
+
+export interface CustomPersonality {
+  id: string;
+  name: string;
+  instructions: string;
+}
+
+export interface PersonalityLimits {
+  name_max_length: number;
+  instructions_max_length: number;
+  max_custom: number;
+}
+
+export interface PersonalitySettings {
+  ok: boolean;
+  selected: string;
+  custom: CustomPersonality[];
+  presets: PersonalityPreset[];
+  limits: PersonalityLimits;
+}
+
 export interface ConversationMessage {
   id: string;
   kind: "user" | "assistant" | "error" | "notice" | "result";
@@ -58,6 +85,7 @@ export interface AgentEvent {
   imagePath?: string;
   message?: ConversationMessage;
   settings?: MascotSettings;
+  personality?: Omit<PersonalitySettings, "ok">;
 }
 
 interface OperationResult {
@@ -65,6 +93,10 @@ interface OperationResult {
   error?: string;
   message?: ConversationMessage;
   settings?: MascotSettings;
+  selected?: string;
+  custom?: CustomPersonality[];
+  presets?: PersonalityPreset[];
+  limits?: PersonalityLimits;
 }
 
 interface DesktopStatus {
@@ -75,6 +107,7 @@ interface DesktopStatus {
   computer_approval_levels: string[];
   vision_model: string;
   mascot_settings: MascotSettings;
+  personality: string;
 }
 
 async function request<T>(path: string, body?: object): Promise<T> {
@@ -115,4 +148,7 @@ export const desktopApi = {
   get_conversation: () => request<ConversationSnapshot>("/api/conversation"),
   set_mascot_settings: (settings: MascotSettings) =>
     operation("/api/settings/mascot", { settings }),
+  get_personality: () => request<PersonalitySettings>("/api/settings/personality"),
+  set_personality: (personality: { selected: string; custom: CustomPersonality[] }) =>
+    operation("/api/settings/personality", personality),
 };

@@ -100,6 +100,22 @@ The desktop app uses a locally hosted React + TypeScript frontend in a Microsoft
 
 The desktop app is Windows-only and requires Python 3.9+ and Node.js only when the UI needs to be built. Microsoft Edge is used when installed; otherwise the default browser opens. The server listens only on `127.0.0.1:43127` and requires a local `Host`. In normal mode it shuts down a few seconds after the last app window closes; autonomous mode keeps it alive without windows. For development, run `python .\winzi.pyw --server` to keep the server alive, then open `http://127.0.0.1:43127/`. The app asks for confirmation for SAFE, CAUTION, and DANGEROUS commands by default. In Settings, users can choose which risk levels require approval; unchecked levels are executed automatically, including DANGEROUS if unchecked. The same choice exists separately for mouse, keyboard, and screen actions. The exact PowerShell text (or the computer action description), risk level, and rationale are displayed for actions that require approval. In Settings, the active model is chosen from the live OpenRouter catalog (`GET /api/models`, cached locally in `%LOCALAPPDATA%\WindowsAutopilotAgent\models_cache.json`): the selector has a search bar for name, provider or family, filters for provider, capabilities, free models and maximum input/output price, sorting by price, context length, provider or name, and shows input/output price per million tokens, context window and supported capabilities for each model. A manual model ID remains available; the chosen model is stored in `%LOCALAPPDATA%\WindowsAutopilotAgent\settings.json` and persists across restarts until changed. Chat transcripts are stored in browser local storage on this device and can be cleared from History. This preview has no installer yet. The CLI remains independently usable without the desktop dependencies.
 
+### Personality
+
+Open **Settings → Personalità** to choose how Winzi speaks to you. Five ready-made styles are available:
+
+- **Predefinita** – the way Winzi speaks today: direct and concise.
+- **Bambini** – short sentences and simple words, with everyday examples for technical terms.
+- **Insegnante passo passo** – says what it is about to do and why, explains the result, then moves on to the next step.
+- **Amichevole** – warm and friendly, but still short.
+- **Conciso** – just a few words and short lists.
+
+You can also add your own style: give it a name and write a short description of how you want Winzi to talk. Custom styles can be selected, edited and deleted. If you delete the style currently in use, Winzi goes back to **Predefinita**. Up to 20 custom styles can be saved, with a name of up to 40 characters and a description of up to 2000 characters. Empty names, duplicate names and names of ready-made styles are refused with a clear message.
+
+Your choice is saved on this device and applies to both the main window and the mascot chat from your next message. It stays selected when you close and reopen Winzi, and it cannot be changed while Winzi is working. The terminal CLI always uses the default style.
+
+A personality changes only the tone and language of Winzi's messages. It does not change what Winzi can do: safety rules, confirmation prompts, action rules and the response format stay the same. If the settings file is missing or unreadable, Winzi starts with **Predefinita**.
+
 Before each screenshot the overlay hides and Winzi waits for it to disappear, so the mascot is not captured. After an approval, the action waits one second before it runs.
 
 While Winzi is working, a small Clippy-style companion can appear on the desktop: the amber mascot floats in the corner (blinking, following the pointer with its gaze, and changing expression with the task state) and a speech bubble above it shows the current status and latest explanation.
