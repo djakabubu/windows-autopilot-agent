@@ -174,6 +174,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.server.bridge.get_conversation_snapshot())
         elif route == "/api/settings/mascot":
             self._send_json(200, self.server.bridge.get_mascot_settings())
+        elif route == "/api/settings/personality":
+            self._send_json(200, self.server.bridge.get_personality())
         elif route == "/api/presence":
             self._stream_presence()
         elif route.startswith("/api/screenshot/"):
@@ -260,6 +262,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 )
             elif route == "/api/settings/model":
                 result = self.server.bridge.set_model(payload.get("model"))
+            elif route == "/api/settings/personality":
+                result = self.server.bridge.set_personality(payload)
             elif route == "/api/settings/mascot":
                 settings = payload.get("settings")
                 if not isinstance(settings, dict):

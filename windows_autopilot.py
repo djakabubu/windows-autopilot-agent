@@ -864,13 +864,19 @@ def limit_text(text: str, limit: int) -> str:
 # SYSTEM PROMPT
 # ============================================================
 
-def build_system_prompt() -> str:
-    """Build the system prompt with the current local context."""
+def build_system_prompt(personality: Optional[str] = None) -> str:
+    """Build the system prompt with the current local context.
+
+    ``personality`` is optional style instructions for user-facing messages.
+    When it is missing or blank, the returned prompt is identical to the
+    default one and no PERSONALITY section is added.
+    """
     user = getpass.getuser()
     cwd = os.getcwd()
     os_name = platform.platform()
     py_version = platform.python_version()
     admin = is_admin()
+    personality_section = _format_personality_section(personality)
 
     return f"""
 You are Windows Autopilot, a technical agent working directly on a Windows machine.
@@ -995,6 +1001,24 @@ STYLE:
 - No verbose explanations while you are working.
 - At the end, summarize what was done and any command the user will have to run
   manually because it requires interaction or a decision.
+{personality_section}"""
+
+
+def _format_personality_section(personality: Optional[str]) -> str:
+    """Return the optional PERSONALITY prompt section, or an empty string."""
+    if not isinstance(personality, str) or not personality.strip():
+        return ""
+    instructions = personality.strip()
+    return f"""
+PERSONALITY:
+- This section changes only the tone and language of user-facing messages:
+  the "message" field and the final summary.
+- It never overrides OPERATING PRINCIPLES, RESPONSE PROTOCOL, ACTION RULES,
+  the approval rules or the ban on inventing output.
+- If it conflicts with STYLE, the personality wins only on tone and language;
+  staying concise and summarizing at the end are still required.
+
+{instructions}
 """
 
 

@@ -220,6 +220,68 @@ class DesktopHTTPServerTests(unittest.TestCase):
             payload = json.loads(response.read().decode("utf-8"))
         self.assertEqual(payload, {"ok": True, "settings": settings})
 
+    def test_personality_endpoints_are_forwarded(self):
+        personality = {
+            "ok": True,
+            "selected": "child",
+            "custom": [
+                {
+                    "id": "custom-1",
+                    "name": "Pirata",
+                    "instructions": "Parla come un pirata.",
+                },
+            ],
+            "presets": [
+                {
+                    "id": "default",
+                    "name": "Predefinita",
+                    "description": "Il comportamento di oggi, diretta e concisa.",
+                    "instructions": "",
+                },
+            ],
+            "limits": {
+                "name_max_length": 40,
+                "instructions_max_length": 2000,
+                "max_custom": 20,
+            },
+        }
+        self.bridge.get_personality.return_value = personality
+        with urlopen(f"{self.url}/api/settings/personality", timeout=2) as response:
+            self.assertEqual(json.loads(response.read().decode("utf-8")), personality)
+
+        update = {"selected": "child", "custom": personality["custom"]}
+        saved = {key: value for key, value in personality.items() if key != "ok"}
+        self.bridge.set_personality.return_value = {"ok": True, **saved}
+        request = Request(
+            f"{self.url}/api/settings/personality",
+            data=json.dumps(update).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+
+        self.assertTrue(payload["ok"])
+        self.bridge.set_personality.assert_called_once_with(update)
+
+    def test_personality_validation_error_is_returned_as_ok_false(self):
+        error = "Il nome della personalità è obbligatorio."
+        self.bridge.set_personality.return_value = {"ok": False, "error": error}
+        request = Request(
+            f"{self.url}/api/settings/personality",
+            data=json.dumps({
+                "selected": "default",
+                "custom": [{"name": "", "instructions": "Parla piano."}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload, {"ok": False, "error": error})
+
     def test_mascot_settings_update_is_forwarded_and_minimizes_new_autonomous_mode(self):
         previous = {
             "interactive": True,

@@ -5,7 +5,12 @@ import ModelSelector from "./ModelSelector";
 import type { MascotState, MascotVariant } from "./mascotState";
 import type { CatalogModel } from "./modelCatalog";
 import { desktopApi } from "./api";
-import type { ConversationMessage, MascotSettings } from "./api";
+import type {
+  ConversationMessage,
+  CustomPersonality,
+  MascotSettings,
+  PersonalitySettings,
+} from "./api";
 type MessageId = string | number;
 type Message =
   | { id: MessageId; kind: "user" | "assistant" | "error" | "notice"; text: string }
@@ -282,6 +287,18 @@ function App() {
   const [theme, setTheme] = useState<"light" | "dark">(initialSettings.current.theme);
   const [mascotSettings, setMascotSettings] = useState<MascotSettings>(DEFAULT_MASCOT_SETTINGS);
   const [mascotSaving, setMascotSaving] = useState(false);
+  const [personality, setPersonality] = useState<PersonalitySettings | null>(null);
+  const [personalitySaving, setPersonalitySaving] = useState(false);
+  const [personalityError, setPersonalityError] = useState("");
+  const [personalityNotice, setPersonalityNotice] = useState("");
+  const [personalityForm, setPersonalityForm] = useState<{
+    mode: "add" | "edit";
+    id?: string;
+    name: string;
+    instructions: string;
+  } | null>(null);
+  const [personalityFormError, setPersonalityFormError] = useState("");
+  const [personalityDeleteId, setPersonalityDeleteId] = useState<string | null>(null);
   const [mascotState, setMascotState] = useState<MascotState>("idle");
   const [welcomeCopy, setWelcomeCopy] = useState(() => getWelcomeCopy("idle"));
   const [mascotVariant, setMascotVariant] = useState<MascotVariant | null>(null);
@@ -409,6 +426,21 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!connected || personality) return;
+    let active = true;
+    void desktopApi
+      .get_personality()
+      .then((result) => {
+        if (!active || !result?.ok) return;
+        setPersonality(result);
+      })
+      .catch(() => {
+        // The settings section stays in its loading state if the server is not ready yet.
+      });
+    return () => { active = false; };
+  }, [connected, personality]);
+
+  useEffect(() => {
     let active = true;
     let inFlight = false;
     const poll = async () => {
@@ -475,6 +507,8 @@ function App() {
             setStateWithVariant("idle");
           } else if (event.type === "mascot_settings" && event.settings) {
             setMascotSettings(event.settings);
+          } else if (event.type === "personality_settings" && event.personality) {
+            setPersonality({ ok: true, ...event.personality });
           } else if (event.type === "approval") {
             const approval: Approval = {
               id: event.id ?? "",
@@ -734,6 +768,114 @@ function App() {
       return;
     }
     if (result.settings) setMascotSettings(result.settings);
+  };
+
+  const savePersonalityChange = async (
+    next: { selected: string; custom: CustomPersonality[] },
+    successMessage: string,
+  ): Promise<boolean> => {
+    setPersonalitySaving(true);
+    setPersonalityError("");
+    setPersonalityNotice("");
+    const result = await desktopApi.set_personality(next);
+    setPersonalitySaving(false);
+    if (!result.ok) {
+      setPersonalityError(result.error ?? "Impossibile salvare la personalità.");
+      return false;
+    }
+    if (result.selected && result.custom && result.presets && result.limits) {
+      setPersonality({
+        ok: true,
+        selected: result.selected,
+        custom: result.custom,
+        presets: result.presets,
+        limits: result.limits,
+      });
+    }
+    setPersonalityNotice(successMessage);
+    return true;
+  };
+
+  const selectPersonality = async (id: string) => {
+    if (!personality || id === personality.selected || personalitySaving) return;
+    await savePersonalityChange(
+      { selected: id, custom: personality.custom },
+      "Personalità aggiornata.",
+    );
+  };
+
+  const openAddPersonality = () => {
+    setPersonalityDeleteId(null);
+    setPersonalityError("");
+    setPersonalityNotice("");
+    setPersonalityFormError("");
+    setPersonalityForm({ mode: "add", name: "", instructions: "" });
+  };
+
+  const openEditPersonality = (profile: CustomPersonality) => {
+    setPersonalityDeleteId(null);
+    setPersonalityError("");
+    setPersonalityNotice("");
+    setPersonalityFormError("");
+    setPersonalityForm({
+      mode: "edit",
+      id: profile.id,
+      name: profile.name,
+      instructions: profile.instructions,
+    });
+  };
+
+  const submitPersonalityForm = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!personality || !personalityForm || personalitySaving) return;
+    const name = personalityForm.name.trim();
+    const instructions = personalityForm.instructions.trim();
+    if (!name) {
+      setPersonalityFormError("Il nome della personalità è obbligatorio.");
+      return;
+    }
+    if (!instructions) {
+      setPersonalityFormError("Le istruzioni della personalità sono obbligatorie.");
+      return;
+    }
+    if (
+      personalityForm.mode === "add"
+      && personality.custom.length >= personality.limits.max_custom
+    ) {
+      setPersonalityFormError(
+        `Puoi creare al massimo ${personality.limits.max_custom} personalità personalizzate.`,
+      );
+      return;
+    }
+    setPersonalityFormError("");
+    const custom: CustomPersonality[] = personalityForm.mode === "add"
+      ? [...personality.custom, { id: crypto.randomUUID(), name, instructions }]
+      : personality.custom.map((profile) =>
+          profile.id === personalityForm.id
+            ? { ...profile, name, instructions }
+            : profile,
+        );
+    const ok = await savePersonalityChange(
+      { selected: personality.selected, custom },
+      personalityForm.mode === "add" ? "Personalità aggiunta." : "Personalità aggiornata.",
+    );
+    if (ok) setPersonalityForm(null);
+  };
+
+  const confirmDeletePersonality = async (id: string) => {
+    if (!personality || personalitySaving) return;
+    const custom = personality.custom.filter((profile) => profile.id !== id);
+    const selected = personality.selected === id ? "default" : personality.selected;
+    const ok = await savePersonalityChange(
+      { selected, custom },
+      "Personalità eliminata.",
+    );
+    if (ok) {
+      setPersonalityDeleteId(null);
+      if (personalityForm?.mode === "edit" && personalityForm.id === id) {
+        setPersonalityForm(null);
+      }
+    }
   };
 
   return (
@@ -1043,6 +1185,216 @@ function App() {
                     </button>
                     <small>Il modello scelto dal catalogo OpenRouter resta salvato su questo dispositivo fino a una nuova modifica.</small>
                   </form>
+                </section>
+                <section className="settings-group personality-settings" aria-labelledby="personality-heading">
+                  <h3 id="personality-heading">Personalità</h3>
+                  <p>
+                    Scegli come Winzi ti parla. La personalità cambia solo tono e lingua dei
+                    messaggi: regole di sicurezza, richieste di conferma e formato delle
+                    risposte restano invariati.
+                  </p>
+                  {busy && (
+                    <p className="panel-hint">Attendi la fine dell'attività per cambiare personalità.</p>
+                  )}
+                  {personalityError && <p className="personality-error" role="alert">{personalityError}</p>}
+                  {personalityNotice && !personalityError && (
+                    <p className="personality-notice" role="status">{personalityNotice}</p>
+                  )}
+                  <fieldset className="personality-list" disabled={busy || personalitySaving || !settingsReady}>
+                    <legend className="sr-only">Personalità preimpostate</legend>
+                    {personality ? personality.presets.map((preset) => {
+                      const active = personality.selected === preset.id;
+                      return (
+                        <label className={`personality-card${active ? " active" : ""}`} key={preset.id}>
+                          <input
+                            type="radio"
+                            name="winzi-personality"
+                            value={preset.id}
+                            checked={active}
+                            onChange={() => void selectPersonality(preset.id)}
+                          />
+                          <span className="personality-card-body">
+                            <span className="personality-card-head">
+                              <strong>{preset.name}</strong>
+                              {active && <span className="personality-badge">Attiva</span>}
+                            </span>
+                            <small>{preset.description}</small>
+                          </span>
+                        </label>
+                      );
+                    }) : (
+                      <p className="panel-hint">Caricamento delle personalità…</p>
+                    )}
+                  </fieldset>
+                  {personality && (
+                    <>
+                      <div className="personality-custom-header">
+                        <h4>Personalizzate</h4>
+                        <button
+                          className="quiet-button"
+                          type="button"
+                          onClick={openAddPersonality}
+                          disabled={
+                            busy
+                            || personalitySaving
+                            || !settingsReady
+                            || personalityForm !== null
+                            || personality.custom.length >= personality.limits.max_custom
+                          }
+                        >
+                          Aggiungi personalità
+                        </button>
+                      </div>
+                      {personality.custom.length === 0 ? (
+                        <p className="panel-hint">Non hai ancora creato personalità personalizzate.</p>
+                      ) : (
+                        <ul className="personality-custom-list">
+                          {personality.custom.map((profile) => {
+                            const active = personality.selected === profile.id;
+                            const editingThis =
+                              personalityForm !== null
+                              && personalityForm.mode === "edit"
+                              && personalityForm.id === profile.id;
+                            return (
+                              <li className={`personality-custom-item${active ? " active" : ""}`} key={profile.id}>
+                                <label className="personality-custom-select">
+                                  <input
+                                    type="radio"
+                                    name="winzi-personality"
+                                    value={profile.id}
+                                    checked={active}
+                                    disabled={busy || personalitySaving || !settingsReady}
+                                    onChange={() => void selectPersonality(profile.id)}
+                                  />
+                                  <span className="personality-card-body">
+                                    <span className="personality-card-head">
+                                      <strong>{profile.name}</strong>
+                                      {active && <span className="personality-badge">Attiva</span>}
+                                    </span>
+                                    <small>{profile.instructions}</small>
+                                  </span>
+                                </label>
+                                <div className="personality-custom-actions">
+                                  <button
+                                    className="link-button"
+                                    type="button"
+                                    onClick={() => openEditPersonality(profile)}
+                                    disabled={busy || personalitySaving || !settingsReady || editingThis}
+                                  >
+                                    Modifica
+                                  </button>
+                                  <button
+                                    className="link-button personality-delete"
+                                    type="button"
+                                    onClick={() => {
+                                      setPersonalityDeleteId(profile.id);
+                                      setPersonalityForm(null);
+                                      setPersonalityFormError("");
+                                    }}
+                                    disabled={busy || personalitySaving || !settingsReady}
+                                  >
+                                    Elimina
+                                  </button>
+                                </div>
+                                {personalityDeleteId === profile.id && (
+                                  <div
+                                    className="personality-confirm"
+                                    role="group"
+                                    aria-label={`Conferma eliminazione di ${profile.name}`}
+                                  >
+                                    <span>
+                                      Eliminare «{profile.name}»?
+                                      {active ? " La selezione tornerà a Predefinita." : ""}
+                                    </span>
+                                    <div className="personality-confirm-actions">
+                                      <button
+                                        className="quiet-button"
+                                        type="button"
+                                        onClick={() => setPersonalityDeleteId(null)}
+                                        disabled={personalitySaving}
+                                      >
+                                        Annulla
+                                      </button>
+                                      <button
+                                        className="primary-button personality-confirm-delete"
+                                        type="button"
+                                        onClick={() => void confirmDeletePersonality(profile.id)}
+                                        disabled={personalitySaving || busy}
+                                      >
+                                        {personalitySaving ? "Eliminazione…" : "Conferma eliminazione"}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                      {personalityForm && (
+                        <form className="personality-form" onSubmit={(event) => void submitPersonalityForm(event)}>
+                          <h4>{personalityForm.mode === "add" ? "Nuova personalità" : "Modifica personalità"}</h4>
+                          <label htmlFor="personality-name">Nome</label>
+                          <input
+                            id="personality-name"
+                            type="text"
+                            value={personalityForm.name}
+                            maxLength={personality.limits.name_max_length}
+                            onChange={(event) => setPersonalityForm({ ...personalityForm, name: event.target.value })}
+                            placeholder="Per esempio: Coach motivazionale"
+                            autoComplete="off"
+                            disabled={personalitySaving}
+                          />
+                          <small>
+                            {personalityForm.name.trim().length}/{personality.limits.name_max_length} caratteri
+                          </small>
+                          <label htmlFor="personality-instructions">Istruzioni di stile</label>
+                          <textarea
+                            id="personality-instructions"
+                            value={personalityForm.instructions}
+                            maxLength={personality.limits.instructions_max_length}
+                            rows={5}
+                            onChange={(event) => setPersonalityForm({ ...personalityForm, instructions: event.target.value })}
+                            placeholder="Descrivi come Winzi deve parlarti: tono, lingua, livello di dettaglio…"
+                            disabled={personalitySaving}
+                          />
+                          <small>
+                            {personalityForm.instructions.trim().length}/{personality.limits.instructions_max_length} caratteri
+                          </small>
+                          {personalityFormError && (
+                            <p className="personality-error" role="alert">{personalityFormError}</p>
+                          )}
+                          <div className="personality-form-actions">
+                            <button
+                              className="quiet-button"
+                              type="button"
+                              onClick={() => {
+                                setPersonalityForm(null);
+                                setPersonalityFormError("");
+                              }}
+                              disabled={personalitySaving}
+                            >
+                              Annulla
+                            </button>
+                            <button
+                              className="primary-button"
+                              type="submit"
+                              disabled={
+                                personalitySaving
+                                || !personalityForm.name.trim()
+                                || !personalityForm.instructions.trim()
+                              }
+                            >
+                              {personalitySaving ? "Salvataggio…" : "Salva"}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                      {personalitySaving && (
+                        <p className="panel-hint" role="status">Salvataggio della personalità…</p>
+                      )}
+                    </>
+                  )}
                 </section>
                 <section className="settings-group approval-settings">
                   <h3>Richiedi approvazione per i comandi</h3>
