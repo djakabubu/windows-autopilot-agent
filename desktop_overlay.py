@@ -1148,6 +1148,7 @@ class WinziOverlay:
         self._title = "Winzi"
         self._detail = ""
         self._approval: Optional[dict[str, Any]] = None
+        self._continue: Optional[dict[str, Any]] = None
         self._blink_target = 0.0
         self._blink_amount = 0.0
         self._phase = 0.0
@@ -1182,6 +1183,7 @@ class WinziOverlay:
         self._conversation: list[dict[str, Any]] = []
         self._busy = False
         self._deciding = False
+        self._continuing = False
         self._cancelling = False
         self._chat_open = False
         self._chat_window: Any = None
@@ -1191,6 +1193,8 @@ class WinziOverlay:
         self._chat_dot: Any = None
         self._chat_approval_frame: Any = None
         self._chat_approval_label: Any = None
+        self._chat_continue_frame: Any = None
+        self._chat_continue_label: Any = None
         self._chat_buttons: dict[str, Any] = {}
         self._chat_dirty = True
         self._chat_notice = ""
@@ -1249,6 +1253,7 @@ class WinziOverlay:
         self._canvas.pack()
         self._canvas.tag_bind("approve", "<ButtonPress-1>", lambda _event: self._decide(True))
         self._canvas.tag_bind("reject", "<ButtonPress-1>", lambda _event: self._decide(False))
+        self._canvas.tag_bind("continue", "<ButtonPress-1>", lambda _event: self._continue_next())
         self._bubble.withdraw()
 
         self._sync_environment(force=True)
@@ -1389,7 +1394,7 @@ class WinziOverlay:
 
     def _hide(self) -> None:
         self._hide_job = None
-        if self._approval is not None:
+        if self._approval is not None or self._continue is not None:
             return
         if self._chat_open:
             self._bubble_visible = False
@@ -1434,10 +1439,17 @@ class WinziOverlay:
             return
         if self._capturing or self._closing:
             return
-        if self._approval is not None:
+        if self._approval is not None or self._continue is not None:
             self._show(click_through=False, bubble=True)
         else:
             self._show(click_through=True, bubble=False)
+
+    def _has_pending_attention(self) -> bool:
+        return self._approval is not None or self._continue is not None
+
+    def _clear_continue(self) -> None:
+        self._continue = None
+        self._continuing = False
 
     def _hide_later(self) -> None:
         self._cancel_hide()
@@ -1531,6 +1543,11 @@ class WinziOverlay:
             self._busy = bool(payload.get("busy"))
         approval = payload.get("approval")
         self._approval = approval if isinstance(approval, dict) else None
+        pending_continue = payload.get("continue")
+        self._continue = (
+            pending_continue if isinstance(pending_continue, dict) else None
+        )
+        self._continuing = False
         state = payload.get("state")
         if isinstance(state, str) and state:
             self._set_state(state)
@@ -1541,8 +1558,11 @@ class WinziOverlay:
             self._render_chat()
             self._refresh_chat_controls()
         if self._visible:
-            self._layout()
-            self._paint_mascot(force=True)
+            if self._has_pending_attention():
+                self._refresh(click_through=False)
+            else:
+                self._layout()
+                self._paint_mascot(force=True)
 
     def _apply_conversation_message(self, message: Any) -> None:
         if not isinstance(message, dict):
@@ -1569,6 +1589,7 @@ class WinziOverlay:
         self._busy = False
         self._approval = None
         self._deciding = False
+        self._clear_continue()
         self._cancelling = False
         self._chat_notice = ""
         self._chat_dirty = True
@@ -1703,6 +1724,18 @@ class WinziOverlay:
         )
         reject_button.pack(side="right", padx=(4, 0))
 
+        continue_frame = tk.Frame(inner, bg=CODE_BG, padx=6, pady=5)
+        continue_label = tk.Label(
+            continue_frame, text="", bg=CODE_BG, fg=TEXT,
+            font=self._fonts.get("body"), anchor="w", justify="left",
+            wraplength=max(160, int(240 * self._scale)),
+        )
+        continue_label.pack(side="left", fill="x", expand=True)
+        continue_button = self._make_chat_button(
+            continue_frame, "Avanti", self._continue_next, primary=True,
+        )
+        continue_button.pack(side="right", padx=(4, 0))
+
         footer = tk.Frame(inner, bg=CREAM)
         footer.pack(fill="x", pady=(6, 0))
         composer = tk.Frame(footer, bg=CREAM)
@@ -1745,6 +1778,8 @@ class WinziOverlay:
         self._chat_dot = dot
         self._chat_approval_frame = approval_frame
         self._chat_approval_label = approval_label
+        self._chat_continue_frame = continue_frame
+        self._chat_continue_label = continue_label
         self._chat_exit_button = exit_button
         self._chat_close_button = close_button
         self._chat_buttons = {
@@ -1753,6 +1788,7 @@ class WinziOverlay:
             "new": new_button,
             "approve": approve_button,
             "reject": reject_button,
+            "continue": continue_button,
             "exit": exit_button,
         }
 
@@ -1828,6 +1864,8 @@ class WinziOverlay:
         try:
             if self._approval:
                 status_text = "Serve una conferma"
+            elif self._continue:
+                status_text = "In attesa di Avanti"
             elif self._busy:
                 status_text = "Sto lavorando…"
             elif self._state == "success":
@@ -1862,6 +1900,15 @@ class WinziOverlay:
                     buttons[name].configure(
                         state="normal" if self._approval and not deciding else "disabled",
                     )
+            if "continue" in buttons:
+                buttons["continue"].configure(
+                    text="Invio…" if self._continuing else "Avanti",
+                    state=(
+                        "normal"
+                        if self._continue and not self._continuing
+                        else "disabled"
+                    ),
+                )
             exit_button = buttons.get("exit")
             if exit_button is not None:
                 if self._mascot_settings.get("autonomous"):
@@ -1886,6 +1933,19 @@ class WinziOverlay:
                         frame.pack(fill="x", pady=(6, 0))
                 else:
                     frame.pack_forget()
+            continue_frame = self._chat_continue_frame
+            if continue_frame is not None:
+                if self._continue:
+                    text_value = str(self._continue.get("text") or "").strip()
+                    label = "Passo pronto"
+                    if text_value:
+                        label += f"\n{self._short(text_value, 160)}"
+                    if self._chat_continue_label is not None:
+                        self._chat_continue_label.configure(text=label)
+                    if not continue_frame.winfo_ismapped():
+                        continue_frame.pack(fill="x", pady=(6, 0))
+                else:
+                    continue_frame.pack_forget()
         except Exception:
             pass
 
@@ -1920,8 +1980,8 @@ class WinziOverlay:
             except Exception:
                 pass
         if self._visible:
-            self._refresh(click_through=self._approval is None)
-            if self._state in {"success", "error", "idle"} and self._approval is None:
+            self._refresh(click_through=not self._has_pending_attention())
+            if self._state in {"success", "error", "idle"} and not self._has_pending_attention():
                 self._hide_later()
 
     def _toggle_chat(self) -> None:
@@ -2126,6 +2186,8 @@ class WinziOverlay:
         content_key = (
             width, round(u, 4), self._title, detail, approval_text, command,
             self._status_color(), self._approval is not None,
+            self._continue is not None, self._continuing,
+            (self._continue or {}).get("id"),
         )
         if (
             content_key == self._content_key
@@ -2254,6 +2316,8 @@ class WinziOverlay:
             y = self._bottom(item) + int(round(8 * u))
         if self._approval is not None:
             y = self._draw_approval(inner_left, y, inner_w, u, approval_text, command)
+        elif self._continue is not None:
+            y = self._draw_continue(inner_left, y, inner_w, u)
         bbox = canvas.bbox("fg")
         if not bbox:
             bbox = (0, 0, width, max(1, y))
@@ -2297,6 +2361,28 @@ class WinziOverlay:
         )
         return y + button_h
 
+    def _draw_continue(
+        self, left: int, y: float, width: int, u: float,
+    ) -> float:
+        """Draw the Avanti button shown while a step-by-step pause is pending."""
+        canvas = self._canvas
+        hint = "Premi Avanti per continuare."
+        item = canvas.create_text(
+            left, y, text=hint, anchor="nw", font=self._fonts["body"],
+            fill=TEXT_SOFT, width=width, tags=("fg",),
+        )
+        y = self._bottom(item) + int(round(10 * u))
+        button_w = max(48, int(round(112 * u)))
+        button_h = max(18, int(round(30 * u)))
+        fill = NEUTRAL_BUTTON if self._continuing else ACCENT
+        text_color = NEUTRAL_TEXT if self._continuing else "#ffffff"
+        label = "Invio…" if self._continuing else "Avanti"
+        self._button(
+            left + width - button_w, y, button_w, button_h, label,
+            fill, text_color, "continue",
+        )
+        return y + button_h
+
     def _button(
         self, x: float, y: float, width: int, height: int, label: str,
         fill: str, text_color: str, tag: str,
@@ -2329,6 +2415,8 @@ class WinziOverlay:
     def _status_color(self) -> str:
         if self._approval:
             return RISK_COLORS.get(str(self._approval.get("risk")), ACCENT)
+        if self._continue:
+            return ACCENT
         return {
             "success": SUCCESS, "error": ERROR, "thinking": ACCENT,
             "acting": ACCENT, "speaking": ACCENT,
@@ -2613,14 +2701,14 @@ class WinziOverlay:
             self._sync_environment()
             self._last_frame_key = None
             self._show(
-                click_through=self._approval is None,
+                click_through=not self._has_pending_attention(),
                 bubble=self._bubble_visible,
             )
         else:
             # Winzi may have been minimized while the capture was running.
             self._show(
-                click_through=self._approval is None,
-                bubble=self._approval is not None,
+                click_through=not self._has_pending_attention(),
+                bubble=self._has_pending_attention(),
             )
 
     # ------------------------------------------------------------- events
@@ -2691,14 +2779,38 @@ class WinziOverlay:
             self._title = "Ti spiego"
             self._detail = self._short(str(event.get("text") or ""), 320)
             self._refresh()
+        elif kind == "continue_required":
+            self._set_state("speaking")
+            self._continue = {
+                "id": str(event.get("id") or ""),
+                "text": str(event.get("text") or ""),
+                "step": event.get("step"),
+            }
+            self._continuing = False
+            self._title = "Serve un tuo Avanti"
+            self._detail = self._short(self._continue["text"], 320)
+            self._refresh(click_through=False)
+            self._refresh_chat_controls()
+        elif kind == "continue_decided":
+            if self._continue and self._continue.get("id") == event.get("id"):
+                accepted = bool(event.get("accepted"))
+                self._clear_continue()
+                if accepted:
+                    self._set_state("acting")
+                    self._title = "Continuo"
+                    self._detail = ""
+                self._refresh(click_through=not self._has_pending_attention())
+                self._refresh_chat_controls()
         elif kind == "approval":
             self._set_state("approval")
+            self._clear_continue()
             self._approval = event
             self._deciding = False
             risk = str(event.get("risk") or "CAUTION")
             self._title = "Serve la tua conferma"
             self._detail = f"Rischio {risk}: decidi tu prima che proceda."
             self._refresh(click_through=False)
+            self._refresh_chat_controls()
         elif kind == "approval_decided":
             if self._approval and self._approval.get("id") == event.get("id"):
                 approved = bool(event.get("approved"))
@@ -2714,6 +2826,7 @@ class WinziOverlay:
                 self._refresh()
         elif kind == "command_result":
             code = event.get("code", 1)
+            self._clear_continue()
             self._set_state("success" if code == 0 else "error")
             self._title = (
                 "Azione completata" if code == 0
@@ -2728,12 +2841,15 @@ class WinziOverlay:
             self._detail = self._short(str(event.get("text") or ""), 320)
             self._refresh()
         elif kind == "error":
+            self._clear_continue()
             self._set_state("error")
             self._title = "Si è verificato un problema"
             self._detail = self._short(str(event.get("text") or ""), 320)
             self._refresh()
+            self._refresh_chat_controls()
         elif kind == "task_finished":
             self._approval = None
+            self._clear_continue()
             self._busy = False
             self._cancelling = False
             self._deciding = False
@@ -2760,6 +2876,7 @@ class WinziOverlay:
         if status in {"thinking", "acting"}:
             self._busy = True
         elif status in {"success", "idle"}:
+            self._clear_continue()
             self._busy = False
             self._cancelling = False
             self._deciding = False
@@ -2773,6 +2890,34 @@ class WinziOverlay:
         self._refresh_chat_controls()
         if status in {"success", "idle"}:
             self._hide_later()
+
+    def _continue_next(self) -> None:
+        """Send Avanti for the pending step-by-step pause (duplicate-safe)."""
+        pending = self._continue
+        if pending is None or self._continuing:
+            return
+        self._continuing = True
+        self._refresh_chat_controls()
+        if self._visible:
+            self._layout()
+        try:
+            result = _request_json(
+                "/api/continue",
+                {"continueId": str(pending.get("id") or "")},
+            )
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._continuing = False
+            error = str(
+                (result or {}).get("error") or "Impossibile inviare Avanti."
+            )
+            self._title = "Impossibile inviare Avanti"
+            self._detail = self._short(error, 320)
+            self._chat_notice = error
+            self._refresh(click_through=False)
+            self._render_chat()
+            self._refresh_chat_controls()
 
     def _decide(self, approved: bool) -> None:
         approval = self._approval

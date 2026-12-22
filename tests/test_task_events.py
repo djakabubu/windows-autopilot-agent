@@ -169,6 +169,155 @@ class TaskEventTests(unittest.TestCase):
         self.assertEqual(rejected[0]["code"], 125)
         self.assertEqual(rejected[0]["stderr"], "Command rejected by the user.")
 
+    def test_step_by_step_pauses_before_action_and_resumes_on_continue(self):
+        messages = [{"role": "system", "content": "system"}]
+        responses = [
+            json.dumps({
+                "message": "Adesso apro il file.",
+                "wait_for_user": True,
+                "action": {"type": "shell", "command": "Get-Date", "reason": "Read the date"},
+            }),
+            json.dumps({"message": "Fatto.", "action": None}),
+        ]
+        task = agent.iter_task_events(
+            "Spiegami", messages, "test-model", 3, stream=False,
+            approval_levels=set(), step_by_step=True,
+        )
+
+        with patch.object(agent, "call_openrouter", side_effect=responses):
+            with patch.object(
+                agent, "assess_command",
+                return_value=agent.RiskAssessment("SAFE", []),
+            ):
+                with patch.object(
+                    agent, "execute_shell_command", return_value=("ok", "", 0, 0.1),
+                ) as execute:
+                    event = next(task)
+                    self.assertEqual(event["type"], "status")
+                    self.assertEqual(next(task)["type"], "assistant")
+                    pending = next(task)
+                    self.assertEqual(pending["type"], "continue_required")
+                    self.assertTrue(pending["id"])
+                    self.assertEqual(pending["text"], "Adesso apro il file.")
+                    self.assertEqual(pending["step"], 1)
+                    execute.assert_not_called()
+
+                    event = task.send("continue")
+                    rest = []
+                    while True:
+                        rest.append(event)
+                        try:
+                            event = task.send(None)
+                        except StopIteration:
+                            break
+                    execute.assert_called_once()
+                    self.assertIn("complete", [item["type"] for item in rest])
+
+    def test_step_by_step_ignores_internal_steps_and_final_summary(self):
+        messages = [{"role": "system", "content": "system"}]
+        responses = [
+            json.dumps({
+                "message": "Cerco l'applicazione.",
+                "wait_for_user": False,
+                "action": {"type": "shell", "command": "Get-Date", "reason": "Find app"},
+            }),
+            json.dumps({
+                "message": "Riepilogo finale.",
+                "wait_for_user": True,
+                "action": None,
+            }),
+        ]
+
+        with patch.object(agent, "call_openrouter", side_effect=responses):
+            with patch.object(
+                agent, "assess_command",
+                return_value=agent.RiskAssessment("SAFE", []),
+            ):
+                with patch.object(
+                    agent, "execute_shell_command", return_value=("ok", "", 0, 0.1),
+                ) as execute:
+                    events = list(agent.iter_task_events(
+                        "Cerco", messages, "test-model", 3, stream=False,
+                        approval_levels=set(), step_by_step=True,
+                    ))
+        self.assertNotIn("continue_required", [event["type"] for event in events])
+        execute.assert_called_once()
+
+    def test_step_by_step_is_disabled_without_mode_flag(self):
+        messages = [{"role": "system", "content": "system"}]
+        responses = [
+            json.dumps({
+                "message": "Adesso apro il file.",
+                "wait_for_user": True,
+                "action": {"type": "shell", "command": "Get-Date", "reason": "Read the date"},
+            }),
+            json.dumps({"message": "Fatto.", "action": None}),
+        ]
+
+        with patch.object(agent, "call_openrouter", side_effect=responses):
+            with patch.object(
+                agent, "assess_command",
+                return_value=agent.RiskAssessment("SAFE", []),
+            ):
+                with patch.object(
+                    agent, "execute_shell_command", return_value=("ok", "", 0, 0.1),
+                ) as execute:
+                    events = list(agent.iter_task_events(
+                        "Cerco", messages, "test-model", 3, stream=False,
+                        approval_levels=set(), step_by_step=False,
+                    ))
+        self.assertNotIn("continue_required", [event["type"] for event in events])
+        execute.assert_called_once()
+
+    def test_step_by_step_continue_comes_before_risk_approval(self):
+        messages = [{"role": "system", "content": "system"}]
+        response = json.dumps({
+            "message": "Adesso eseguo il comando.",
+            "wait_for_user": True,
+            "action": {"type": "shell", "command": "Get-Date", "reason": "Read the date"},
+        })
+        task = agent.iter_task_events(
+            "Spiegami", messages, "test-model", 3, stream=False,
+            approval_levels={"SAFE"}, step_by_step=True,
+        )
+
+        with patch.object(agent, "call_openrouter", return_value=response):
+            with patch.object(
+                agent, "assess_command",
+                return_value=agent.RiskAssessment("SAFE", []),
+            ):
+                with patch.object(agent, "execute_shell_command") as execute:
+                    self.assertEqual(next(task)["type"], "status")
+                    self.assertEqual(next(task)["type"], "assistant")
+                    self.assertEqual(next(task)["type"], "continue_required")
+                    self.assertEqual(task.send("continue")["type"], "classification")
+                    approval = task.send(None)
+                    self.assertEqual(approval["type"], "approval_required")
+                    rejected = task.send("no")
+                    self.assertEqual(rejected["type"], "command_result")
+                    self.assertEqual(rejected["code"], 125)
+                    execute.assert_not_called()
+
+    def test_step_by_step_stop_does_not_execute_action(self):
+        messages = [{"role": "system", "content": "system"}]
+        response = json.dumps({
+            "message": "Adesso apro Word.",
+            "wait_for_user": True,
+            "action": {"type": "shell", "command": "Get-Date", "reason": "Open app"},
+        })
+        task = agent.iter_task_events(
+            "Spiegami", messages, "test-model", 3, stream=False,
+            approval_levels=set(), step_by_step=True,
+        )
+
+        with patch.object(agent, "call_openrouter", return_value=response):
+            with patch.object(agent, "execute_shell_command") as execute:
+                self.assertEqual(next(task)["type"], "status")
+                self.assertEqual(next(task)["type"], "assistant")
+                self.assertEqual(next(task)["type"], "continue_required")
+                self.assertEqual(task.send("stop")["type"], "stopped")
+                execute.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
