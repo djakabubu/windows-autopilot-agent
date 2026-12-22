@@ -545,6 +545,108 @@ class MainWindowVisibilityTests(unittest.TestCase):
         self.assertEqual(instance._root.scheduled[-1], (overlay.POLL_MS, instance._poll))
 
 
+class StepByStepOverlayTests(unittest.TestCase):
+    def _overlay(self) -> overlay.WinziOverlay:
+        instance = overlay.WinziOverlay()
+        instance._root = _FakeRoot()
+        instance._visible = False
+        instance._minimized = True
+        instance._refresh = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        return instance
+
+    def test_continue_event_shows_button_and_click_sends_once(self):
+        instance = self._overlay()
+        instance._handle_event({
+            "type": "continue_required",
+            "id": "c1",
+            "text": "Adesso apro Word.",
+            "step": 2,
+        })
+        self.assertEqual(instance._continue["id"], "c1")
+        self.assertEqual(instance._detail, "Adesso apro Word.")
+        self.assertEqual(instance._title, "Serve un tuo Avanti")
+        self.assertFalse(instance._continuing)
+
+        calls: list[tuple[str, object]] = []
+        original = overlay._request_json
+
+        def fake_request(path, body=None):
+            calls.append((path, body))
+            return {"ok": True}
+
+        overlay._request_json = fake_request  # type: ignore[assignment]
+        try:
+            instance._continue_next()
+            instance._continue_next()
+        finally:
+            overlay._request_json = original  # type: ignore[assignment]
+
+        self.assertEqual(calls, [("/api/continue", {"continueId": "c1"})])
+        self.assertTrue(instance._continuing)
+        instance._handle_event({"type": "continue_decided", "id": "c1", "accepted": True})
+        self.assertIsNone(instance._continue)
+        self.assertFalse(instance._continuing)
+        self.assertEqual(instance._state, "acting")
+
+    def test_continue_error_allows_retry(self):
+        instance = self._overlay()
+        instance._handle_event({
+            "type": "continue_required", "id": "c1", "text": "Passo", "step": 1,
+        })
+        calls: list[tuple[str, object]] = []
+        responses = [
+            {"ok": False, "error": "Richiesta non più attiva."},
+            {"ok": True},
+        ]
+        original = overlay._request_json
+
+        def fake_request(path, body=None):
+            calls.append((path, body))
+            return responses.pop(0)
+
+        overlay._request_json = fake_request  # type: ignore[assignment]
+        try:
+            instance._continue_next()
+            self.assertFalse(instance._continuing)
+            self.assertEqual(instance._continue["id"], "c1")
+            self.assertIn("non più attiva", instance._detail)
+            instance._continue_next()
+            self.assertTrue(instance._continuing)
+        finally:
+            overlay._request_json = original  # type: ignore[assignment]
+        self.assertEqual(len(calls), 2)
+
+    def test_snapshot_reconstructs_continue_and_finish_clears_it(self):
+        instance = self._overlay()
+        instance._visible = True
+        refreshes: list[bool] = []
+        instance._refresh = lambda *args, **kwargs: refreshes.append(  # type: ignore[method-assign]
+            bool(kwargs.get("click_through", args[0] if args else True))
+        )
+        instance._apply_snapshot({
+            "ok": True,
+            "busy": True,
+            "messages": [],
+            "approval": None,
+            "continue": {"id": "c1", "text": "Passo", "step": 1},
+            "state": "speaking",
+        })
+        self.assertEqual(instance._continue["id"], "c1")
+        self.assertEqual(refreshes, [False])
+
+        instance._handle_event({"type": "task_finished"})
+        self.assertIsNone(instance._continue)
+        self.assertFalse(instance._continuing)
+
+    def test_conversation_reset_clears_continue(self):
+        instance = self._overlay()
+        instance._continue = {"id": "c1", "text": "Passo", "step": 1}
+        instance._continuing = True
+        instance._apply_conversation_reset()
+        self.assertIsNone(instance._continue)
+        self.assertFalse(instance._continuing)
+
+
 class InteractionAndChatHelperTests(unittest.TestCase):
     def test_interaction_tracker_distinguishes_click_double_click_and_drag(self):
         tracker = overlay.InteractionTracker(

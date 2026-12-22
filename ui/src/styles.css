@@ -397,6 +397,13 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .personality-form input:focus, .personality-form textarea:focus { outline: none; border-color: var(--ochre); box-shadow: 0 0 0 3px #bd823d1c; }
 .personality-form small { color: var(--muted); font-size: 10px; text-align: right; }
 .personality-form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.personality-form .personality-check { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); font-weight: 600; cursor: pointer; }
+.personality-form .personality-check input { width: 15px; height: 15px; flex: 0 0 15px; margin: 1px 0 0; accent-color: var(--ochre); }
+.personality-form .personality-check span { display: grid; gap: 2px; }
+.personality-form .personality-check small { color: var(--muted); font-size: 10px; font-weight: 400; text-align: left; }
+.continue-card .approval-icon { font-size: 16px; }
+.continue-card .approval-title > div { display: grid; gap: 4px; }
+.continue-card .approval-title span:not(.approval-icon) { color: var(--muted); font-size: 11px; }
 .personality-error { margin: 6px 0 !important; padding: 8px 10px; border-radius: 7px; color: #873b31 !important; background: #f8e6e2; font-size: 11px !important; line-height: 1.45; }
 .window[data-theme="dark"] .personality-error { color: #efb6a5 !important; background: #573932; }
 .personality-notice { margin: 6px 0 !important; padding: 8px 10px; border-radius: 7px; color: #2c6b3f !important; background: #e3f2e7; font-size: 11px !important; line-height: 1.45; }

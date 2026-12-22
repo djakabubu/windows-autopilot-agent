@@ -47,12 +47,13 @@ DEFAULT_PERSONALITY_ID = "default"
 PERSONALITY_NAME_MAX_LENGTH = 40
 PERSONALITY_INSTRUCTIONS_MAX_LENGTH = 2000
 PERSONALITY_MAX_CUSTOM = 20
-PERSONALITY_PRESETS: tuple[dict[str, str], ...] = (
+PERSONALITY_PRESETS: tuple[dict[str, Any], ...] = (
     {
         "id": "default",
         "name": "Predefinita",
         "description": "Il comportamento di oggi, diretta e concisa.",
         "instructions": "",
+        "step_by_step": False,
     },
     {
         "id": "child",
@@ -67,6 +68,7 @@ PERSONALITY_PRESETS: tuple[dict[str, str], ...] = (
             "con un esempio quotidiano. Evita dettagli spaventosi. Scrivi i "
             "messaggi per l'utente in italiano."
         ),
+        "step_by_step": False,
     },
     {
         "id": "teacher",
@@ -82,6 +84,7 @@ PERSONALITY_PRESETS: tuple[dict[str, str], ...] = (
             "sola azione per risposta e chiudi con un riepilogo semplice e "
             "comprensibile. Scrivi i messaggi per l'utente in italiano."
         ),
+        "step_by_step": True,
     },
     {
         "id": "friendly",
@@ -94,6 +97,7 @@ PERSONALITY_PRESETS: tuple[dict[str, str], ...] = (
             "un breve incoraggiamento, restando sempre concisa. Scrivi i "
             "messaggi per l'utente in italiano."
         ),
+        "step_by_step": False,
     },
     {
         "id": "concise",
@@ -103,6 +107,7 @@ PERSONALITY_PRESETS: tuple[dict[str, str], ...] = (
             "Usa poche parole: elenchi brevi, nessun convenevole, solo quello "
             "che serve. Scrivi i messaggi per l'utente in italiano."
         ),
+        "step_by_step": False,
     },
 )
 _PRESET_IDS = {preset["id"] for preset in PERSONALITY_PRESETS}
@@ -251,7 +256,7 @@ def _normalize_personality(
             f"Puoi creare al massimo {PERSONALITY_MAX_CUSTOM} personalità personalizzate."
         )
 
-    custom: list[dict[str, str]] = []
+    custom: list[dict[str, Any]] = []
     seen_names: set[str] = set()
     seen_ids: set[str] = set()
     reserved_names = _PRESET_NAMES | {preset_id.casefold() for preset_id in _PRESET_IDS}
@@ -264,6 +269,9 @@ def _normalize_personality(
             continue
         raw_name = item.get("name")
         raw_instructions = item.get("instructions")
+        raw_step_by_step = item.get("step_by_step", False)
+        if strict and not isinstance(raw_step_by_step, bool):
+            return None, "Il flag tutor passo passo non è valido."
         if not isinstance(raw_name, str) or not isinstance(raw_instructions, str):
             if strict:
                 return None, "Nome e istruzioni della personalità sono obbligatori."
@@ -319,6 +327,7 @@ def _normalize_personality(
             "id": candidate_id,
             "name": name,
             "instructions": instructions,
+            "step_by_step": bool(raw_step_by_step) if isinstance(raw_step_by_step, bool) else False,
         })
 
     raw_selected = value.get("selected")
@@ -375,6 +384,18 @@ def personality_instructions(state: dict[str, Any]) -> Optional[str]:
     return None
 
 
+def personality_step_by_step(state: dict[str, Any]) -> bool:
+    """Return whether the selected personality uses step-by-step tutor mode."""
+    selected = state.get("selected")
+    for preset in PERSONALITY_PRESETS:
+        if preset["id"] == selected:
+            return bool(preset.get("step_by_step"))
+    for profile in state.get("custom") or []:
+        if profile.get("id") == selected:
+            return bool(profile.get("step_by_step"))
+    return False
+
+
 def personality_payload(state: dict[str, Any]) -> dict[str, Any]:
     return {
         "selected": state.get("selected", DEFAULT_PERSONALITY_ID),
@@ -385,6 +406,7 @@ def personality_payload(state: dict[str, Any]) -> dict[str, Any]:
                 "name": preset["name"],
                 "description": preset["description"],
                 "instructions": preset["instructions"],
+                "step_by_step": bool(preset.get("step_by_step")),
             }
             for preset in PERSONALITY_PRESETS
         ],
@@ -409,12 +431,14 @@ class DesktopBridge:
         self._task_state = "idle"
         self._cancel_event: Optional[threading.Event] = None
         self._pending_approval: Optional[dict[str, Any]] = None
+        self._pending_continue: Optional[dict[str, Any]] = None
         self._personality = load_personality()
         self._messages = [
             {
                 "role": "system",
                 "content": engine.build_system_prompt(
-                    personality=personality_instructions(self._personality)
+                    personality=personality_instructions(self._personality),
+                    step_by_step=personality_step_by_step(self._personality),
                 ),
             }
         ]
@@ -534,7 +558,8 @@ class DesktopBridge:
     def _apply_personality_prompt(self) -> None:
         """Rebuild the system message in place, keeping the conversation."""
         prompt = engine.build_system_prompt(
-            personality=personality_instructions(self._personality)
+            personality=personality_instructions(self._personality),
+            step_by_step=personality_step_by_step(self._personality),
         )
         if self._messages and isinstance(self._messages[0], dict):
             self._messages[0]["content"] = prompt
@@ -554,11 +579,20 @@ class DesktopBridge:
                     "reasons": list(pending.get("reasons") or []),
                     "kind": pending.get("kind", "shell"),
                 }
+            pending_continue = self._pending_continue
+            continue_request = None
+            if pending_continue:
+                continue_request = {
+                    "id": pending_continue.get("id", ""),
+                    "text": pending_continue.get("text", ""),
+                    "step": pending_continue.get("step"),
+                }
             return {
                 "ok": True,
                 "busy": self._busy,
                 "messages": [dict(message) for message in self._conversation],
                 "approval": approval,
+                "continue": continue_request,
                 "state": self._task_state,
                 "mascot_settings": dict(self._mascot_settings),
             }
@@ -646,6 +680,7 @@ class DesktopBridge:
             self._cancel_event = threading.Event()
             approval_levels = set(self._approval_levels)
             computer_approval_levels = set(self._computer_approval_levels)
+            step_by_step = personality_step_by_step(self._personality)
             self._log_activity("user_request", text=request)
             user_message = self._append_conversation_message(
                 {"kind": "user", "text": request}
@@ -658,6 +693,7 @@ class DesktopBridge:
                     approval_levels,
                     computer_approval_levels,
                     self._cancel_event,
+                    step_by_step,
                 ),
                 name="windows-agent-task",
                 daemon=True,
@@ -688,6 +724,33 @@ class DesktopBridge:
         })
         return {"ok": True}
 
+    def respond_to_continue(self, continue_id: str) -> dict[str, Any]:
+        """Confirm one step-by-step tutor pause (idempotent clicks rejected)."""
+        with self._lock:
+            pending = self._pending_continue
+            if not pending or pending["id"] != continue_id:
+                return {
+                    "ok": False,
+                    "error": "La richiesta di Avanti non è più attiva.",
+                }
+            if pending["event"].is_set():
+                return {
+                    "ok": False,
+                    "error": "Hai già confermato questo passaggio.",
+                }
+            self._log_activity(
+                "continue_decision",
+                step=pending.get("step"),
+            )
+            pending["accepted"] = True
+            pending["event"].set()
+        self._emit({
+            "type": "continue_decided",
+            "id": continue_id,
+            "accepted": True,
+        })
+        return {"ok": True}
+
     def new_conversation(self) -> dict[str, Any]:
         with self._lock:
             if self._busy:
@@ -696,16 +759,19 @@ class DesktopBridge:
                 {
                     "role": "system",
                     "content": engine.build_system_prompt(
-                        personality=personality_instructions(self._personality)
+                        personality=personality_instructions(self._personality),
+                        step_by_step=personality_step_by_step(self._personality),
                     ),
                 }
             ]
             self._conversation = []
+            self._pending_continue = None
         self._emit({"type": "conversation_reset"})
         return {"ok": True}
 
     def cancel_task(self) -> dict[str, Any]:
         pending_id: Optional[str] = None
+        pending_continue_id: Optional[str] = None
         with self._lock:
             if not self._busy or not self._cancel_event:
                 return {"ok": False, "error": "Non c'è nessuna attività da fermare."}
@@ -714,6 +780,10 @@ class DesktopBridge:
                 pending_id = str(self._pending_approval.get("id") or "")
                 self._pending_approval["approved"] = False
                 self._pending_approval["event"].set()
+            if self._pending_continue:
+                pending_continue_id = str(self._pending_continue.get("id") or "")
+                self._pending_continue["accepted"] = False
+                self._pending_continue["event"].set()
             self._log_activity("task_cancelled")
             stopped_message = self._append_conversation_message(
                 {"kind": "notice", "text": "Attività fermata."}
@@ -723,6 +793,12 @@ class DesktopBridge:
                 "type": "approval_decided",
                 "id": pending_id,
                 "approved": False,
+            })
+        if pending_continue_id:
+            self._emit({
+                "type": "continue_decided",
+                "id": pending_continue_id,
+                "accepted": False,
             })
         self._emit({"type": "conversation_message", "message": stopped_message})
         return {"ok": True}
@@ -734,6 +810,9 @@ class DesktopBridge:
             if self._pending_approval:
                 self._pending_approval["approved"] = False
                 self._pending_approval["event"].set()
+            if self._pending_continue:
+                self._pending_continue["accepted"] = False
+                self._pending_continue["event"].set()
 
     def _append_conversation_message(self, message: dict[str, Any]) -> dict[str, Any]:
         """Store one UI-visible message and return it (caller emits the event)."""
@@ -768,6 +847,10 @@ class DesktopBridge:
             self._task_state = "approval"
         elif kind == "approval_decided":
             self._task_state = "acting" if event.get("approved") else "error"
+        elif kind == "continue_required":
+            self._task_state = "speaking"
+        elif kind == "continue_decided":
+            self._task_state = "acting" if event.get("accepted") else "idle"
         elif kind in {"message", "notice"}:
             self._task_state = "speaking"
         elif kind == "error":
@@ -796,6 +879,7 @@ class DesktopBridge:
         approval_levels: set[str],
         computer_approval_levels: set[str],
         cancel_event: threading.Event,
+        step_by_step: bool = False,
     ) -> None:
         task = engine.iter_task_events(
             prompt,
@@ -809,6 +893,7 @@ class DesktopBridge:
             computer_approval_levels=computer_approval_levels,
             vision_model=engine.VISION_MODEL,
             cancel_event=cancel_event,
+            step_by_step=step_by_step,
         )
         try:
             event = next(task)
@@ -851,6 +936,33 @@ class DesktopBridge:
                     with self._lock:
                         if self._pending_approval is pending:
                             self._pending_approval = None
+                elif event_type == "continue_required":
+                    continue_id = uuid.uuid4().hex
+                    continue_event = threading.Event()
+                    pending_continue = {
+                        "id": continue_id,
+                        "event": continue_event,
+                        "accepted": False,
+                        "text": str(event.get("text") or ""),
+                        "step": event.get("step"),
+                    }
+                    with self._lock:
+                        self._pending_continue = pending_continue
+                    self._emit({
+                        "type": "continue_required",
+                        "id": continue_id,
+                        "text": pending_continue["text"],
+                        "step": pending_continue["step"],
+                    })
+                    continue_event.wait()
+                    with self._lock:
+                        accepted = (
+                            bool(pending_continue["accepted"])
+                            and not cancel_event.is_set()
+                        )
+                        if self._pending_continue is pending_continue:
+                            self._pending_continue = None
+                    decision = "continue" if accepted else "stop"
                 elif event_type == "status":
                     self._emit(event)
                 elif event_type == "capture_starting":
@@ -928,6 +1040,10 @@ class DesktopBridge:
                     self._pending_approval["approved"] = False
                     self._pending_approval["event"].set()
                     self._pending_approval = None
+                if self._pending_continue:
+                    self._pending_continue["accepted"] = False
+                    self._pending_continue["event"].set()
+                    self._pending_continue = None
                 self._busy = False
                 if self._cancel_event is cancel_event:
                     self._cancel_event = None
