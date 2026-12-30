@@ -39,6 +39,71 @@ type NewMessage =
       imagePath?: string;
     };
 
+type IconName =
+  | "history"
+  | "settings"
+  | "plus"
+  | "close"
+  | "alert"
+  | "chevronRight"
+  | "send"
+  | "stop";
+
+// Small inline SVG icon set shared by the restyled Winzi UI (no icon dependency).
+function Icon({ name }: { name: IconName }) {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {name === "history" && (
+        <>
+          <path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1" />
+          <path d="M3.5 4.5v4h4" />
+          <path d="M12 7.5V12l3 2" />
+        </>
+      )}
+      {name === "settings" && (
+        <>
+          <path d="M4 7h8" />
+          <path d="M16 7h4" />
+          <circle cx="14" cy="7" r="2" />
+          <path d="M4 12h2" />
+          <path d="M10 12h10" />
+          <circle cx="8" cy="12" r="2" />
+          <path d="M4 17h6" />
+          <path d="M14 17h6" />
+          <circle cx="12" cy="17" r="2" />
+        </>
+      )}
+      {name === "plus" && <path d="M12 5v14M5 12h14" />}
+      {name === "close" && <path d="M6 6l12 12M18 6 6 18" />}
+      {name === "alert" && (
+        <>
+          <path d="M10.3 4.2 2.9 17.1A1.4 1.4 0 0 0 4.1 19h15.8a1.4 1.4 0 0 0 1.2-1.9L13.7 4.2a2 2 0 0 0-3.4 0Z" />
+          <path d="M12 9v4.5" />
+          <path d="M12 16.8v.2" />
+        </>
+      )}
+      {name === "chevronRight" && <path d="m9 6 6 6-6 6" />}
+      {name === "send" && (
+        <>
+          <path d="M21 3 10 14" />
+          <path d="M21 3 14.5 21l-4.5-7-7-4.5L21 3Z" />
+        </>
+      )}
+      {name === "stop" && <rect x="6.5" y="6.5" width="11" height="11" rx="2.5" />}
+    </svg>
+  );
+}
+
 const DEFAULT_MASCOT_SETTINGS: MascotSettings = {
   interactive: true,
   autonomous: false,
@@ -949,8 +1014,13 @@ function App() {
   return (
     <main className="window" data-theme={theme}>
       <header className="titlebar">
-        <img className="brand-mark" src="/winzi.svg" alt="" />
-        <strong>Winzi</strong>
+        <span className="brand-badge">
+          <img className="brand-mark" src="/winzi.svg" alt="" />
+        </span>
+        <span className="brand-text">
+          <strong>Winzi</strong>
+          <span>Assistente desktop</span>
+        </span>
         <span className={`connection ${configured ? "online" : "offline"}`} role="status">
           <span className="connection-dot" />
           {connected ? connectionMessage : "Connessione al motore…"}
@@ -961,10 +1031,10 @@ function App() {
         <aside className="mascot-panel">
           <nav className="mascot-nav" aria-label="Navigazione Winzi">
             <button className="nav-button" type="button" onClick={() => setOpenPanel("history")} aria-label="Apri cronologia">
-              <span aria-hidden="true">◷</span><span>Cronologia</span>
+              <Icon name="history" /><span>Cronologia</span>
             </button>
             <button className="nav-button" type="button" onClick={() => setOpenPanel("settings")} aria-label="Apri impostazioni">
-              <span aria-hidden="true">⚙</span><span>Impostazioni</span>
+              <Icon name="settings" /><span>Impostazioni</span>
             </button>
           </nav>
           <h1 aria-live="polite">{welcomeCopy.title}</h1>
@@ -1013,7 +1083,7 @@ function App() {
                       document.getElementById("prompt")?.focus();
                     }}
                   >
-                    <span aria-hidden="true">›</span>{title}
+                    <span className="prompt-glyph" aria-hidden="true"><Icon name="chevronRight" /></span>{title}
                   </button>
                 ))}
               </div>
@@ -1035,8 +1105,8 @@ function App() {
               <h2>Chat con Winzi</h2>
               <p>{approvalLevels.length === 3 ? "Winzi chiede conferma per ogni livello di rischio." : "I livelli di rischio non selezionati vengono approvati automaticamente."}</p>
             </div>
-            <button className="quiet-button" type="button" onClick={resetConversation} disabled={busy}>
-              Nuova chat
+            <button className="quiet-button new-chat-button" type="button" onClick={resetConversation} disabled={busy}>
+              <Icon name="plus" /><span>Nuova chat</span>
             </button>
           </header>
 
@@ -1092,7 +1162,7 @@ function App() {
             {approvals.map((approval) => (
               <article className="approval-card" key={approval.id} aria-label="Conferma richiesta">
                 <div className="approval-title">
-                  <span className="approval-icon" aria-hidden="true">!</span>
+                  <span className="approval-icon" aria-hidden="true"><Icon name="alert" /></span>
                   <div>
                     <strong>Prima di procedere, serve la tua conferma</strong>
                     <span className={`risk risk-${approval.risk.toLowerCase()}`}>
@@ -1120,7 +1190,7 @@ function App() {
             {pendingContinue && (
               <article className="approval-card continue-card" key={pendingContinue.id} aria-label="Passo passo: Avanti">
                 <div className="approval-title">
-                  <span className="approval-icon" aria-hidden="true">›</span>
+                  <span className="approval-icon" aria-hidden="true"><Icon name="chevronRight" /></span>
                   <div>
                     <strong>Passo pronto</strong>
                     <span>Leggi la spiegazione, poi premi Avanti per proseguire.</span>
@@ -1160,11 +1230,11 @@ function App() {
             />
             {busy ? (
               <button className="quiet-button stop-button" type="button" onClick={() => void cancelTask()} disabled={cancelling}>
-                {cancelling ? "Interruzione…" : "Stop"}
+                <Icon name="stop" /><span>{cancelling ? "Interruzione…" : "Stop"}</span>
               </button>
             ) : (
               <button className="primary-button send-button" type="submit" disabled={readOnly || !settingsReady || !draft.trim() || !configured}>
-                Invia
+                <Icon name="send" /><span>Invia</span>
               </button>
             )}
           </form>
@@ -1185,7 +1255,7 @@ function App() {
                 <p>Winzi</p>
                 <h2 id="utility-title">{openPanel === "history" ? "Cronologia" : "Impostazioni"}</h2>
               </div>
-              <button className="quiet-button" type="button" onClick={() => setOpenPanel(null)} aria-label="Chiudi">×</button>
+              <button className="quiet-button icon-button" type="button" onClick={() => setOpenPanel(null)} aria-label="Chiudi"><Icon name="close" /></button>
             </header>
             {openPanel === "history" ? (
               <div className="history-list">
