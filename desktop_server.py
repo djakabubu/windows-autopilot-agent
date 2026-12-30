@@ -176,6 +176,10 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.server.bridge.get_mascot_settings())
         elif route == "/api/settings/personality":
             self._send_json(200, self.server.bridge.get_personality())
+        elif route == "/api/settings/voice":
+            self._send_json(200, self.server.bridge.get_voice_settings())
+        elif route == "/api/voice":
+            self._send_json(200, self.server.bridge.get_voice_state())
         elif route == "/api/presence":
             self._stream_presence()
         elif route.startswith("/api/screenshot/"):
@@ -267,6 +271,16 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.bridge.set_model(payload.get("model"))
             elif route == "/api/settings/personality":
                 result = self.server.bridge.set_personality(payload)
+            elif route == "/api/settings/voice":
+                if "enabled" in payload:
+                    enabled_value = payload.get("enabled")
+                elif "value" in payload:
+                    enabled_value = payload.get("value")
+                else:
+                    enabled_value = None
+                result = self.server.bridge.set_voice_enabled(enabled_value)
+            elif route == "/api/voice/skip":
+                result = self.server.bridge.skip_voice()
             elif route == "/api/settings/mascot":
                 settings = payload.get("settings")
                 if not isinstance(settings, dict):

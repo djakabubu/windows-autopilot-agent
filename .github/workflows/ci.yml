@@ -26,6 +26,7 @@ jobs:
           desktop_backend.py
           desktop_server.py
           desktop_overlay.py
+          desktop_voice.py
           computer_control.py
           winzi.pyw
 

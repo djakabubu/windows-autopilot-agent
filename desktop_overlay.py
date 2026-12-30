@@ -1149,6 +1149,8 @@ class WinziOverlay:
         self._detail = ""
         self._approval: Optional[dict[str, Any]] = None
         self._continue: Optional[dict[str, Any]] = None
+        self._voice: Optional[dict[str, Any]] = None
+        self._voice_skipping = False
         self._blink_target = 0.0
         self._blink_amount = 0.0
         self._phase = 0.0
@@ -1195,6 +1197,9 @@ class WinziOverlay:
         self._chat_approval_label: Any = None
         self._chat_continue_frame: Any = None
         self._chat_continue_label: Any = None
+        self._chat_voice_frame: Any = None
+        self._chat_voice_label: Any = None
+        self._chat_footer: Any = None
         self._chat_buttons: dict[str, Any] = {}
         self._chat_dirty = True
         self._chat_notice = ""
@@ -1254,6 +1259,7 @@ class WinziOverlay:
         self._canvas.tag_bind("approve", "<ButtonPress-1>", lambda _event: self._decide(True))
         self._canvas.tag_bind("reject", "<ButtonPress-1>", lambda _event: self._decide(False))
         self._canvas.tag_bind("continue", "<ButtonPress-1>", lambda _event: self._continue_next())
+        self._canvas.tag_bind("voice_skip", "<ButtonPress-1>", lambda _event: self._skip_voice())
         self._bubble.withdraw()
 
         self._sync_environment(force=True)
@@ -1394,7 +1400,7 @@ class WinziOverlay:
 
     def _hide(self) -> None:
         self._hide_job = None
-        if self._approval is not None or self._continue is not None:
+        if self._has_pending_attention():
             return
         if self._chat_open:
             self._bubble_visible = False
@@ -1439,13 +1445,27 @@ class WinziOverlay:
             return
         if self._capturing or self._closing:
             return
-        if self._approval is not None or self._continue is not None:
+        if self._has_pending_attention():
             self._show(click_through=False, bubble=True)
         else:
             self._show(click_through=True, bubble=False)
 
+    def _has_active_voice(self) -> bool:
+        voice = self._voice
+        if not isinstance(voice, dict):
+            return False
+        return bool(
+            voice.get("current")
+            or voice.get("queue")
+            or voice.get("state") in {"queued", "speaking"}
+        )
+
     def _has_pending_attention(self) -> bool:
-        return self._approval is not None or self._continue is not None
+        return (
+            self._approval is not None
+            or self._continue is not None
+            or self._has_active_voice()
+        )
 
     def _clear_continue(self) -> None:
         self._continue = None
@@ -1471,7 +1491,7 @@ class WinziOverlay:
     def _refresh(self, click_through: bool = True) -> None:
         self._sync_environment()
         self._last_frame_key = None
-        self._show(click_through)
+        self._show(click_through and not self._has_pending_attention())
         if self._chat_open:
             self._layout_chat()
             self._render_chat()
@@ -1548,6 +1568,10 @@ class WinziOverlay:
             pending_continue if isinstance(pending_continue, dict) else None
         )
         self._continuing = False
+        voice_payload = payload.get("voice")
+        if isinstance(voice_payload, dict):
+            self._voice = voice_payload
+            self._voice_skipping = False
         state = payload.get("state")
         if isinstance(state, str) and state:
             self._set_state(state)
@@ -1736,6 +1760,18 @@ class WinziOverlay:
         )
         continue_button.pack(side="right", padx=(4, 0))
 
+        voice_frame = tk.Frame(inner, bg=CODE_BG, padx=6, pady=5)
+        voice_label = tk.Label(
+            voice_frame, text="Lettura ad alta voce in corso", bg=CODE_BG,
+            fg=TEXT, font=self._fonts.get("body"), anchor="w", justify="left",
+            wraplength=max(140, int(200 * self._scale)),
+        )
+        voice_label.pack(side="left", fill="x", expand=True)
+        voice_skip_button = self._make_chat_button(
+            voice_frame, "Salta lettura", self._skip_voice,
+        )
+        voice_skip_button.pack(side="right", padx=(4, 0))
+
         footer = tk.Frame(inner, bg=CREAM)
         footer.pack(fill="x", pady=(6, 0))
         composer = tk.Frame(footer, bg=CREAM)
@@ -1780,6 +1816,9 @@ class WinziOverlay:
         self._chat_approval_label = approval_label
         self._chat_continue_frame = continue_frame
         self._chat_continue_label = continue_label
+        self._chat_voice_frame = voice_frame
+        self._chat_voice_label = voice_label
+        self._chat_footer = footer
         self._chat_exit_button = exit_button
         self._chat_close_button = close_button
         self._chat_buttons = {
@@ -1789,6 +1828,7 @@ class WinziOverlay:
             "approve": approve_button,
             "reject": reject_button,
             "continue": continue_button,
+            "skip_voice": voice_skip_button,
             "exit": exit_button,
         }
 
@@ -1866,6 +1906,8 @@ class WinziOverlay:
                 status_text = "Serve una conferma"
             elif self._continue:
                 status_text = "In attesa di Avanti"
+            elif self._has_active_voice():
+                status_text = "Sto leggendo ad alta voce"
             elif self._busy:
                 status_text = "Sto lavorando…"
             elif self._state == "success":
@@ -1909,6 +1951,15 @@ class WinziOverlay:
                         else "disabled"
                     ),
                 )
+            if "skip_voice" in buttons:
+                buttons["skip_voice"].configure(
+                    text="Salto…" if self._voice_skipping else "Salta lettura",
+                    state=(
+                        "normal"
+                        if self._has_active_voice() and not self._voice_skipping
+                        else "disabled"
+                    ),
+                )
             exit_button = buttons.get("exit")
             if exit_button is not None:
                 if self._mascot_settings.get("autonomous"):
@@ -1946,6 +1997,24 @@ class WinziOverlay:
                         continue_frame.pack(fill="x", pady=(6, 0))
                 else:
                     continue_frame.pack_forget()
+            voice_frame = getattr(self, "_chat_voice_frame", None)
+            if voice_frame is not None:
+                if self._has_active_voice():
+                    voice = self._voice or {}
+                    queued = len(voice.get("queue") or [])
+                    label = "Lettura ad alta voce in corso"
+                    if queued:
+                        label += f" · {queued} in coda"
+                    if getattr(self, "_chat_voice_label", None) is not None:
+                        self._chat_voice_label.configure(text=label)
+                    if not voice_frame.winfo_ismapped():
+                        footer = getattr(self, "_chat_footer", None)
+                        if footer is not None:
+                            voice_frame.pack(fill="x", pady=(6, 0), before=footer)
+                        else:
+                            voice_frame.pack(fill="x", pady=(6, 0))
+                else:
+                    voice_frame.pack_forget()
         except Exception:
             pass
 
@@ -2188,6 +2257,7 @@ class WinziOverlay:
             self._status_color(), self._approval is not None,
             self._continue is not None, self._continuing,
             (self._continue or {}).get("id"),
+            self._has_active_voice(), self._voice_skipping,
         )
         if (
             content_key == self._content_key
@@ -2314,10 +2384,17 @@ class WinziOverlay:
                 width=inner_w, tags=("fg",),
             )
             y = self._bottom(item) + int(round(8 * u))
+        drew_action = False
         if self._approval is not None:
             y = self._draw_approval(inner_left, y, inner_w, u, approval_text, command)
+            drew_action = True
         elif self._continue is not None:
             y = self._draw_continue(inner_left, y, inner_w, u)
+            drew_action = True
+        if self._has_active_voice():
+            if drew_action:
+                y += int(round(10 * u))
+            y = self._draw_voice_skip(inner_left, y, inner_w, u)
         bbox = canvas.bbox("fg")
         if not bbox:
             bbox = (0, 0, width, max(1, y))
@@ -2380,6 +2457,28 @@ class WinziOverlay:
         self._button(
             left + width - button_w, y, button_w, button_h, label,
             fill, text_color, "continue",
+        )
+        return y + button_h
+
+    def _draw_voice_skip(
+        self, left: int, y: float, width: int, u: float,
+    ) -> float:
+        """Draw the Salta lettura control while a bubble is being read."""
+        canvas = self._canvas
+        hint = "Lettura ad alta voce in corso."
+        item = canvas.create_text(
+            left, y, text=hint, anchor="nw", font=self._fonts["body"],
+            fill=TEXT_SOFT, width=width, tags=("fg",),
+        )
+        y = self._bottom(item) + int(round(8 * u))
+        button_w = max(72, int(round(124 * u)))
+        button_h = max(18, int(round(30 * u)))
+        fill = NEUTRAL_BUTTON if self._voice_skipping else ACCENT
+        text_color = NEUTRAL_TEXT if self._voice_skipping else "#ffffff"
+        label = "Salto…" if self._voice_skipping else "Salta lettura"
+        self._button(
+            left + width - button_w, y, button_w, button_h, label,
+            fill, text_color, "voice_skip",
         )
         return y + button_h
 
@@ -2772,6 +2871,8 @@ class WinziOverlay:
             self._begin_capture()
         elif kind == "capture_finished":
             self._end_capture()
+        elif kind in {"voice_state", "voice_settings"}:
+            self._apply_voice_state(event.get("voice"))
         elif kind == "status":
             self._handle_status(event)
         elif kind == "message":
@@ -2859,6 +2960,54 @@ class WinziOverlay:
             self._refresh()
             self._refresh_chat_controls()
             self._hide_later()
+
+    def _apply_voice_state(self, voice: Any) -> None:
+        if not isinstance(voice, dict):
+            return
+        self._voice = voice
+        self._voice_skipping = False
+        if self._chat_open:
+            self._refresh_chat_controls()
+        if self._visible:
+            if self._has_pending_attention():
+                self._refresh(click_through=False)
+            else:
+                self._refresh(click_through=True)
+                if (
+                    not self._busy
+                    and not self._has_pending_attention()
+                    and self._state in {"success", "error", "idle"}
+                ):
+                    self._hide_later()
+
+    def _skip_voice(self) -> None:
+        """Ask the server to stop only the current utterance."""
+        if not self._has_active_voice() or self._voice_skipping:
+            return
+        self._voice_skipping = True
+        self._refresh_chat_controls()
+        if self._visible:
+            self._layout()
+        try:
+            result = _request_json("/api/voice/skip", {})
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        if isinstance(result, dict) and result.get("ok"):
+            voice = result.get("voice")
+            if isinstance(voice, dict):
+                self._voice = voice
+            self._voice_skipping = False
+            self._refresh_chat_controls()
+            if self._visible:
+                self._refresh(click_through=not self._has_pending_attention())
+            return
+        self._voice_skipping = False
+        error = str((result or {}).get("error") or "Impossibile saltare la lettura.")
+        self._chat_notice = error
+        self._refresh_chat_controls()
+        if self._visible:
+            self._detail = self._short(error, 320)
+            self._refresh(click_through=False)
 
     def _handle_status(self, event: dict[str, Any]) -> None:
         status = event.get("status")

@@ -126,6 +126,16 @@ Most personalities change only the tone and language of Winzi's messages. The **
 
 Before each screenshot the overlay hides and Winzi waits for it to disappear, so the mascot is not captured. After an approval, the action waits one second before it runs.
 
+### Voice
+
+Open **Settings → Voce** and turn on **Leggi ad alta voce i fumetti**. The setting is off by default and is saved on this device, so it stays as you left it after reopening Winzi.
+
+Voice reading uses the voices installed in Windows 10/11 through Windows PowerShell. It is free, works offline, and needs no account or API key. An Italian voice is used when one is installed; otherwise Windows uses its default voice. If Windows PowerShell or a voice is unavailable, Winzi keeps working and shows or records the error.
+
+With voice enabled, Winzi reads assistant messages, notices and errors in full, including text longer than the 320-character preview. It does not read commands, scripts, command output, technical reasons or internal reasoning, and it does not replay old messages when you enable the setting or reopen the app.
+
+Messages are read one at a time in arrival order. Winzi can continue reasoning while the current message is being read. If another message arrives while one is still being read, Winzi waits only until that next message starts, not until it finishes. Use **Salta lettura** in the main window or in the mascot's compact chat to stop the current message and start the next one. Turning the setting off stops the current reading and clears the queue.
+
 While Winzi is working, a small Clippy-style companion can appear on the desktop: the amber mascot floats in the corner (blinking, following the pointer with its gaze, and changing expression with the task state) and a speech bubble above it shows the current status and latest explanation.
 
 The floating mascot appears when you minimize the main Winzi window, or when the window is closed in autonomous mode, so you never see two mascots at once. Restore the Winzi window and the mascot and its bubble disappear right away; anything that happened while the window was visible shows up the next time you minimize it. While Winzi stays minimized and has nothing to report, the mascot remains on the desktop and only the speech bubble goes away. The mascot also hides while a screenshot is taken and comes back when the capture ends.

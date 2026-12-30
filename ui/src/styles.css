@@ -927,6 +927,43 @@ input, select, textarea { color-scheme: inherit; }
   font-family: Consolas, "Cascadia Code", monospace;
 }
 
+.voice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 24px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+}
+.voice-bar-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 550;
+}
+.voice-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+  animation: voice-pulse 1.4s ease-in-out infinite;
+}
+@keyframes voice-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .35; }
+}
+.voice-skip-button {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
 .composer {
   display: flex;
   align-items: center;
@@ -1609,6 +1646,8 @@ input, select, textarea { color-scheme: inherit; }
   .approval-actions { gap: 8px; }
   .approval-actions .quiet-button, .approval-actions .primary-button { flex: 1 1 auto; }
   .readonly-notice { margin: 8px 14px 0; }
+  .voice-bar { padding: 8px 14px; gap: 8px; }
+  .voice-skip-button { min-height: 36px; padding: 6px 10px; }
   .composer { padding: 10px 12px 8px; gap: 8px; }
   .composer input { height: 44px; padding: 0 13px; font-size: 13px; }
   .composer .quiet-button, .composer .primary-button { min-height: 44px; padding: 0 14px; }

@@ -11,6 +11,7 @@ import type {
   CustomPersonality,
   MascotSettings,
   PersonalitySettings,
+  VoiceSnapshot,
 } from "./api";
 type MessageId = string | number;
 type Message =
@@ -356,6 +357,11 @@ function App() {
   const [theme, setTheme] = useState<"light" | "dark">(initialSettings.current.theme);
   const [mascotSettings, setMascotSettings] = useState<MascotSettings>(DEFAULT_MASCOT_SETTINGS);
   const [mascotSaving, setMascotSaving] = useState(false);
+  const [voice, setVoice] = useState<VoiceSnapshot | null>(null);
+  const [voiceSaving, setVoiceSaving] = useState(false);
+  const [voiceError, setVoiceError] = useState("");
+  const [voiceNotice, setVoiceNotice] = useState("");
+  const [voiceSkipping, setVoiceSkipping] = useState(false);
   const [personality, setPersonality] = useState<PersonalitySettings | null>(null);
   const [personalitySaving, setPersonalitySaving] = useState(false);
   const [personalityError, setPersonalityError] = useState("");
@@ -420,6 +426,7 @@ function App() {
       setMessages(mapped.length ? mapped : [greeting]);
       setBusy(Boolean(snapshot.busy));
       if (snapshot.mascot_settings) setMascotSettings(snapshot.mascot_settings);
+      if (snapshot.voice) setVoice(snapshot.voice);
       if (snapshot.state) {
         const allowed: MascotState[] = ["idle", "thinking", "acting", "success", "error"];
         if (allowed.includes(snapshot.state as MascotState)) {
@@ -532,6 +539,7 @@ function App() {
           );
         }
         if (status.mascot_settings) setMascotSettings(status.mascot_settings);
+        if (status.voice) setVoice(status.voice);
         setBusy(status.busy);
         setConnectionError("");
         if (!conversationLoadedRef.current) {
@@ -583,6 +591,11 @@ function App() {
             setStateWithVariant("idle");
           } else if (event.type === "mascot_settings" && event.settings) {
             setMascotSettings(event.settings);
+          } else if (
+            (event.type === "voice_state" || event.type === "voice_settings")
+            && event.voice
+          ) {
+            setVoice(event.voice);
           } else if (event.type === "personality_settings" && event.personality) {
             setPersonality({ ok: true, ...event.personality });
           } else if (event.type === "continue_required") {
@@ -1011,6 +1024,52 @@ function App() {
     }
   };
 
+  const updateVoiceSetting = async (enabled: boolean) => {
+    if (voiceSaving) return;
+    setVoiceSaving(true);
+    setVoiceError("");
+    setVoiceNotice("");
+    const result = await desktopApi.set_voice_enabled(enabled);
+    setVoiceSaving(false);
+    if (!result.ok) {
+      setVoiceError(result.error ?? "Impossibile salvare l'impostazione della voce.");
+      return;
+    }
+    if (result.voice) {
+      setVoice(result.voice);
+    } else {
+      setVoice((current) => (current ? { ...current, enabled } : current));
+    }
+    setVoiceNotice(
+      enabled ? "Lettura ad alta voce attivata." : "Lettura ad alta voce disattivata.",
+    );
+  };
+
+  const skipVoice = async () => {
+    if (voiceSkipping) return;
+    setVoiceSkipping(true);
+    setVoiceError("");
+    const result = await desktopApi.skip_voice();
+    setVoiceSkipping(false);
+    if (!result.ok) {
+      const message = result.error ?? "Impossibile saltare la lettura.";
+      setVoiceError(message);
+      addMessage({ kind: "error", text: message });
+      return;
+    }
+    if (result.voice) setVoice(result.voice);
+  };
+
+  const voiceActive = Boolean(
+    voice
+    && (
+      voice.current
+      || voice.queue.length > 0
+      || voice.state === "queued"
+      || voice.state === "speaking"
+    ),
+  );
+
   return (
     <main className="window" data-theme={theme}>
       <header className="titlebar">
@@ -1217,6 +1276,25 @@ function App() {
             )}
           </div>
 
+          {voiceActive && (
+            <div className="voice-bar" role="status" aria-live="polite">
+              <span className="voice-bar-text">
+                <span className="voice-dot" aria-hidden="true" />
+                {voice?.current?.state === "speaking"
+                  ? "Winzi sta leggendo ad alta voce"
+                  : "Lettura ad alta voce in coda"}
+                {voice && voice.queue_length > 0 ? ` · ${voice.queue_length} in coda` : ""}
+              </span>
+              <button
+                className="quiet-button voice-skip-button"
+                type="button"
+                onClick={() => void skipVoice()}
+                disabled={voiceSkipping}
+              >
+                {voiceSkipping ? "Salto…" : "Salta lettura"}
+              </button>
+            </div>
+          )}
           {readOnly && <p className="readonly-notice">Stai consultando una chat archiviata. Avvia una nuova chat per continuare.</p>}
           <form className="composer" onSubmit={(event) => void submit(event)}>
             <label className="sr-only" htmlFor="prompt">Scrivi una richiesta</label>
@@ -1316,6 +1394,43 @@ function App() {
                     />
                     <span><strong>Mantieni la mascotte sempre in primo piano</strong><small>Resta sopra le altre finestre mentre è visibile</small></span>
                   </label>
+                </section>
+                <section className="settings-group voice-settings" aria-labelledby="voice-heading">
+                  <h3 id="voice-heading">Voce</h3>
+                  <p>
+                    Winzi può leggere ad alta voce i messaggi che mostra nei fumetti,
+                    usando le voci di Windows: gratis, senza account e senza connessione.
+                    Legge solo i testi destinati a te, mai comandi, output o ragionamenti.
+                  </p>
+                  <label className="approval-option">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(voice?.enabled)}
+                      onChange={(event) => void updateVoiceSetting(event.target.checked)}
+                      disabled={voiceSaving || !voice}
+                    />
+                    <span>
+                      <strong>Leggi ad alta voce i fumetti</strong>
+                      <small>Messaggi, note ed errori; disattivata di default</small>
+                    </span>
+                  </label>
+                  {voice && !voice.available && (
+                    <p className="warning-notice" role="status">
+                      {voice.engine_error || "La lettura vocale è disponibile solo su Windows 10/11 con una voce installata."}
+                    </p>
+                  )}
+                  {voiceSaving && (
+                    <p className="panel-hint" role="status">Salvataggio dell'impostazione voce…</p>
+                  )}
+                  {voiceError && <p className="personality-error" role="alert">{voiceError}</p>}
+                  {voiceNotice && !voiceError && (
+                    <p className="personality-notice" role="status">{voiceNotice}</p>
+                  )}
+                  {voice?.last_error && (
+                    <p className="warning-notice" role="status">
+                      Ultimo errore voce: {voice.last_error}
+                    </p>
+                  )}
                 </section>
                 <section className="settings-group">
                   <h3>Aspetto</h3>
