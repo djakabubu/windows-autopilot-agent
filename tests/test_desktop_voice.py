@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import sys
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 
 from desktop_voice import (
+    EdgeTtsEngine,
+    FallbackVoiceEngine,
     VoiceCoordinator,
     VoiceCancelled,
     VoiceError,
+    _edge_default_voice,
+    _synthesize_edge_audio,
 )
 
 
@@ -216,6 +225,145 @@ class VoiceCoordinatorTests(unittest.TestCase):
         self.assertTrue(coordinator.wait_started(item, timeout=2))
         engine.release("Voce unica.")
         _wait_until(lambda: coordinator.snapshot()["state"] == "idle")
+
+
+
+class EdgeVoiceEngineTests(unittest.TestCase):
+    def test_default_voice_is_italian_neural_and_env_can_override(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("WINZI_VOICE", None)
+            self.assertEqual(_edge_default_voice(), "it-IT-IsabellaNeural")
+        with mock.patch.dict(os.environ, {"WINZI_VOICE": "it-IT-DiegoNeural"}):
+            self.assertEqual(_edge_default_voice(), "it-IT-DiegoNeural")
+
+    def test_edge_engine_plays_mp3_and_removes_temporary_file(self):
+        calls: list[tuple[str, str]] = []
+        played: list[tuple[str, bytes]] = []
+        started: list[bool] = []
+
+        def synthesize(text, voice, cancel_event):
+            calls.append((text, voice))
+            return b"ID3test-audio"
+
+        def play(path, on_started, cancel_event):
+            with open(path, "rb") as stream:
+                played.append((path, stream.read()))
+            on_started()
+
+        engine = EdgeTtsEngine(
+            synthesize=synthesize,
+            play=play,
+            cooldown_seconds=0,
+        )
+        self.assertTrue(engine.available)
+        engine.speak(
+            "Ciao, sono Winzi.",
+            lambda: started.append(True),
+            threading.Event(),
+        )
+
+        self.assertEqual(calls, [("Ciao, sono Winzi.", "it-IT-IsabellaNeural")])
+        self.assertEqual(started, [True])
+        self.assertEqual(played[0][1], b"ID3test-audio")
+        self.assertFalse(os.path.exists(played[0][0]))
+
+    def test_edge_failure_uses_cooldown_and_falls_back_offline(self):
+        attempts: list[str] = []
+        fallback = FakeVoiceEngine(hold=False)
+
+        def synthesize(text, voice, cancel_event):
+            attempts.append(text)
+            raise VoiceError("rete assente")
+
+        engine = FallbackVoiceEngine([
+            EdgeTtsEngine(
+                synthesize=synthesize,
+                play=lambda path, started, cancel: started(),
+                cooldown_seconds=60,
+            ),
+            fallback,
+        ])
+        started: list[bool] = []
+        engine.speak("Primo.", lambda: started.append(True), threading.Event())
+        engine.speak("Secondo.", lambda: started.append(True), threading.Event())
+
+        self.assertEqual(attempts, ["Primo."])
+        self.assertEqual(fallback.calls, ["Primo.", "Secondo."])
+        self.assertEqual(started, [True, True])
+
+    def test_fallback_is_not_used_after_audio_has_started(self):
+        fallback = FakeVoiceEngine(hold=False)
+
+        def play(path, on_started, cancel_event):
+            on_started()
+            raise VoiceError("riproduzione interrotta")
+
+        engine = FallbackVoiceEngine([
+            EdgeTtsEngine(
+                synthesize=lambda text, voice, cancel: b"ID3",
+                play=play,
+                cooldown_seconds=0,
+            ),
+            fallback,
+        ])
+        with self.assertRaises(VoiceError):
+            engine.speak("Ciao.", lambda: None, threading.Event())
+        self.assertEqual(fallback.calls, [])
+
+    def test_edge_engine_propagates_skip_during_synthesis(self):
+        cancel = threading.Event()
+
+        def synthesize(text, voice, cancel_event):
+            cancel_event.set()
+            raise VoiceCancelled()
+
+        engine = EdgeTtsEngine(
+            synthesize=synthesize,
+            play=lambda path, started, cancel: started(),
+            cooldown_seconds=0,
+        )
+        with self.assertRaises(VoiceCancelled):
+            engine.speak("Ciao.", lambda: None, cancel)
+
+    def test_edge_audio_collects_only_audio_chunks_from_library(self):
+        received: list[tuple[str, str, dict]] = []
+
+        class FakeCommunicate:
+            def __init__(self, text, voice, **kwargs):
+                received.append((text, voice, kwargs))
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"abc"}
+                yield {"type": "SentenceBoundary", "text": "abc"}
+                yield {"type": "audio", "data": b"def"}
+
+        fake_module = types.ModuleType("edge_tts")
+        fake_module.Communicate = FakeCommunicate
+        with mock.patch.dict(sys.modules, {"edge_tts": fake_module}):
+            audio = _synthesize_edge_audio("Testo completo.", "it-IT-IsabellaNeural")
+
+        self.assertEqual(audio, b"abcdef")
+        self.assertEqual(received[0][0], "Testo completo.")
+        self.assertEqual(received[0][1], "it-IT-IsabellaNeural")
+
+    def test_edge_audio_synthesis_stops_promptly_on_cancel(self):
+        class SlowCommunicate:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"abc"}
+                await asyncio.sleep(5)
+
+        fake_module = types.ModuleType("edge_tts")
+        fake_module.Communicate = SlowCommunicate
+        cancel = threading.Event()
+        cancel.set()
+        started = time.monotonic()
+        with mock.patch.dict(sys.modules, {"edge_tts": fake_module}):
+            with self.assertRaises(VoiceCancelled):
+                _synthesize_edge_audio("Ciao.", "it-IT-IsabellaNeural", cancel)
+        self.assertLess(time.monotonic() - started, 1.0)
 
 
 if __name__ == "__main__":

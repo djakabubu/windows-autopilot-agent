@@ -1,14 +1,15 @@
 """Text-to-speech coordinator for Winzi.
 
-Only the Python standard library is used. On Windows 10/11 the chosen speech
-engine is the built-in Microsoft Speech API (System.Speech), exposed through
-Windows PowerShell: it is free, needs no account or API key, works offline,
-respects local privacy, and selects an Italian voice when one is installed
-(otherwise it uses the default system voice). Edge TTS was considered as the
-free online alternative, but it requires network access and an unofficial web
-service/protocol dependency; System.Speech ships with Windows and is lighter.
-On other systems, when no voice is installed, or when PowerShell fails, errors
-are reported and the agent loop keeps working without waiting forever.
+Only the Python standard library is used. The preferred engine is the neural
+Italian voice of Microsoft Edge Read Aloud (Edge TTS), reached directly over a
+TLS WebSocket with no API key or account; it needs an internet connection and
+sounds much more natural than the desktop voices built into Windows. When the
+network is unavailable, Winzi falls back to the offline Windows engines: the
+OneCore natural voices (Windows.Media.SpeechSynthesis, e.g. Microsoft
+Cosimo/Elsa) through Windows PowerShell, and finally the classic System.Speech
+(SAPI) voice. On other systems, when no voice is installed, or when every
+engine fails, errors are reported and the agent loop keeps working without
+waiting forever.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -123,6 +125,7 @@ class WindowsSapiEngine(VoiceEngine):
     """Offline Windows speech through System.Speech in Windows PowerShell."""
 
     name = "windows-sapi"
+    _script = _WINDOWS_SAPI_SCRIPT
 
     def __init__(self, executable: Optional[str] = None) -> None:
         detected = executable or shutil.which("powershell.exe") or shutil.which("powershell")
@@ -161,7 +164,7 @@ class WindowsSapiEngine(VoiceEngine):
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
-                    _WINDOWS_SAPI_SCRIPT,
+                    self._script,
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -263,13 +266,411 @@ class WindowsSapiEngine(VoiceEngine):
                 pass
 
 
+
+_WINDOWS_NATURAL_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+try {
+  [Console]::InputEncoding = [System.Text.Encoding]::UTF8
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]
+  $synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
+  $text = [Console]::In.ReadToEnd()
+  if ([string]::IsNullOrWhiteSpace($text)) { exit 0 }
+  $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetGenericArguments().Count -eq 1 } | Select-Object -First 1
+  if ($null -eq $asTask) { throw 'AsTask WinRT non disponibile.' }
+  function Wait-WinRt {
+    param($Operation, $ResultType)
+    $task = $asTask.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
+    $null = $task.Wait()
+    return $task.Result
+  }
+  $op = $synth.SynthesizeTextToStreamAsync($text)
+  $stream = Wait-WinRt -Operation $op -ResultType ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream])
+  $bytes = New-Object byte[] $stream.Size
+  $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
+  $loadOp = $reader.LoadAsync([uint32]$stream.Size)
+  $null = Wait-WinRt -Operation $loadOp -ResultType ([uint32])
+  $null = $reader.ReadBytes($bytes)
+  [Console]::Out.WriteLine('STARTED')
+  [Console]::Out.Flush()
+  $pcm = [System.IO.MemoryStream]::new($bytes)
+  $player = [System.Media.SoundPlayer]::new($pcm)
+  $player.PlaySync()
+  exit 0
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}
+"""
+
+
+class WindowsNaturalEngine(WindowsSapiEngine):
+    """Offline natural OneCore voices via WinRT in Windows PowerShell."""
+
+    name = "windows-natural"
+    _script = _WINDOWS_NATURAL_SCRIPT
+
+
+# --------------------------------------------------------------------------
+# Edge neural voices (free, no API key, needs internet)
+# --------------------------------------------------------------------------
+
+EDGE_DEFAULT_VOICE = "it-IT-IsabellaNeural"
+EDGE_SYNTHESIS_TIMEOUT_SECONDS = 25.0
+EDGE_COOLDOWN_SECONDS = 45.0
+EDGE_MAX_AUDIO_BYTES = 30_000_000
+EDGE_RECEIVE_TIMEOUT_SECONDS = 12
+
+
+def _edge_default_voice() -> str:
+    """Return the configured Italian neural voice (env override allowed)."""
+    configured = os.environ.get("WINZI_VOICE", "").strip()
+    if configured and configured.replace("-", "").replace("_", "").isalnum():
+        return configured
+    return EDGE_DEFAULT_VOICE
+
+
+def _edge_package_available() -> bool:
+    """Return True when the optional edge-tts package can be imported."""
+    try:
+        import edge_tts  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _synthesize_edge_audio(
+    text: str,
+    voice: str,
+    cancel_event: Optional[threading.Event] = None,
+    timeout: float = EDGE_SYNTHESIS_TIMEOUT_SECONDS,
+) -> bytes:
+    """Synthesize the full text with Edge neural voices as one MP3.
+
+    The network stream runs in an asyncio task behind a queue so skipping or
+    disabling the voice cancels synthesis within a fraction of a second.
+    """
+    try:
+        import edge_tts
+    except ImportError as exc:
+        raise VoiceError(
+            "Il componente per la voce neurale Edge non è installato."
+        ) from exc
+
+    import asyncio
+
+    async def collect() -> bytes:
+        communicate = edge_tts.Communicate(
+            text,
+            voice,
+            rate="+0%",
+            pitch="+0Hz",
+            receive_timeout=EDGE_RECEIVE_TIMEOUT_SECONDS,
+            max_retries=1,
+        )
+        queue: "asyncio.Queue[tuple[str, Any]]" = asyncio.Queue()
+
+        async def producer() -> None:
+            try:
+                async for item in communicate.stream():
+                    await queue.put(("item", item))
+                await queue.put(("done", None))
+            except BaseException as exc:  # handed to the consumer thread
+                await queue.put(("error", exc))
+
+        task = asyncio.create_task(producer())
+        audio = bytearray()
+        deadline = asyncio.get_running_loop().time() + timeout
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise VoiceCancelled()
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise VoiceError("Edge TTS non ha risposto in tempo.")
+                try:
+                    kind, payload = await asyncio.wait_for(
+                        queue.get(), timeout=0.2
+                    )
+                except asyncio.TimeoutError:
+                    continue
+                if kind == "item":
+                    if payload.get("type") == "audio":
+                        audio.extend(payload.get("data", b""))
+                        if len(audio) > EDGE_MAX_AUDIO_BYTES:
+                            raise VoiceError("Audio troppo lungo da Edge TTS.")
+                elif kind == "error":
+                    raise payload
+                else:
+                    break
+        finally:
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        if not audio:
+            raise VoiceError("Edge TTS non ha restituito audio.")
+        return bytes(audio)
+
+    try:
+        return asyncio.run(collect())
+    except VoiceCancelled:
+        raise
+    except VoiceError:
+        raise
+    except Exception as exc:
+        detail = str(exc).strip() or exc.__class__.__name__
+        raise VoiceError(detail) from exc
+
+
+def _windows_short_path(path: str) -> str:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        get_short = ctypes.windll.kernel32.GetShortPathNameW
+        get_short.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_short.restype = wintypes.DWORD
+        needed = get_short(path, None, 0)
+        if not needed:
+            return path
+        buffer = ctypes.create_unicode_buffer(needed)
+        if get_short(path, buffer, needed):
+            return buffer.value
+    except Exception:
+        pass
+    return path
+
+
+def _mci_send(command: str, allow_error: bool = False) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        winmm = ctypes.WinDLL("winmm")
+        send = winmm.mciSendStringW
+        send.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, wintypes.HWND]
+        send.restype = wintypes.DWORD
+        reply = ctypes.create_unicode_buffer(128)
+        code = send(command, reply, len(reply), None)
+        if code == 0:
+            return reply.value
+        if allow_error:
+            return ""
+        error = ctypes.create_unicode_buffer(256)
+        winmm.mciGetErrorStringW(code, error, len(error))
+        raise VoiceError(f"Riproduzione audio non riuscita: {error.value or code}")
+    except VoiceError:
+        raise
+    except Exception as exc:
+        if allow_error:
+            return ""
+        raise VoiceError(f"Riproduzione audio non riuscita: {exc}") from exc
+
+
+def _play_mp3_mci(
+    path: str,
+    on_started: Callable[[], None],
+    cancel_event: threading.Event,
+) -> None:
+    """Play an MP3 with the native Windows MCI API and support skipping."""
+    if sys.platform != "win32":
+        raise VoiceError("La riproduzione audio è disponibile solo su Windows.")
+    alias = "winzi_voice"
+    short_path = _windows_short_path(path)
+    _mci_send(f"close {alias}", allow_error=True)
+    try:
+        _mci_send(f'open "{short_path}" type mpegvideo alias {alias}')
+        _mci_send(f"play {alias}")
+        on_started()
+        while True:
+            if cancel_event.is_set():
+                _mci_send(f"stop {alias}", allow_error=True)
+                raise VoiceCancelled()
+            mode = _mci_send(f"status {alias} mode").strip().lower()
+            if mode == "stopped":
+                break
+            time.sleep(0.05)
+    finally:
+        _mci_send(f"close {alias}", allow_error=True)
+
+
+class EdgeTtsEngine(VoiceEngine):
+    """Natural Italian speech through Microsoft Edge's free online voices."""
+
+    name = "edge-tts"
+
+    def __init__(
+        self,
+        voice: Optional[str] = None,
+        synthesize: Optional[
+            Callable[[str, str, Optional[threading.Event]], bytes]
+        ] = None,
+        play: Optional[
+            Callable[[str, Callable[[], None], threading.Event], None]
+        ] = None,
+        cooldown_seconds: float = EDGE_COOLDOWN_SECONDS,
+    ) -> None:
+        self._voice = voice or _edge_default_voice()
+        self._synthesize = synthesize
+        self._play = play
+        self._cooldown_seconds = cooldown_seconds
+        self._cooldown_until = 0.0
+
+    @property
+    def available(self) -> bool:
+        if self._synthesize is not None and self._play is not None:
+            return True
+        return sys.platform == "win32" and _edge_package_available()
+
+    def unavailable_reason(self) -> str:
+        if sys.platform != "win32":
+            return "La voce neurale Edge è disponibile solo su Windows."
+        if not _edge_package_available():
+            return (
+                "La voce neurale Edge non è pronta: il componente edge-tts "
+                "non è installato. Verrà usata la voce locale di Windows se "
+                "disponibile."
+            )
+        return (
+            "La voce neurale Edge non è disponibile: serve una connessione "
+            "internet. Verrà usata la voce locale di Windows se installata."
+        )
+
+    def speak(
+        self,
+        text: str,
+        on_started: Callable[[], None],
+        cancel_event: threading.Event,
+    ) -> None:
+        if not self.available:
+            raise VoiceError(self.unavailable_reason())
+        if time.monotonic() < self._cooldown_until:
+            raise VoiceError(
+                "La voce neurale Edge non era raggiungibile poco fa; "
+                "riproverò più tardi."
+            )
+        voice = self._voice
+        try:
+            if self._synthesize is not None:
+                audio = self._synthesize(text, voice, cancel_event)
+            else:
+                audio = _synthesize_edge_audio(text, voice, cancel_event)
+        except VoiceCancelled:
+            raise
+        except Exception as exc:
+            self._cooldown_until = time.monotonic() + self._cooldown_seconds
+            detail = str(exc).strip() or exc.__class__.__name__
+            raise VoiceError(
+                "Voce neurale Edge non disponibile (serve la connessione "
+                f"internet): {detail}"
+            ) from exc
+        if not audio:
+            self._cooldown_until = time.monotonic() + self._cooldown_seconds
+            raise VoiceError("La voce neurale Edge non ha prodotto audio.")
+        handle, path = tempfile.mkstemp(prefix="winzi-voice-", suffix=".mp3")
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(audio)
+            started = False
+
+            def mark_started() -> None:
+                nonlocal started
+                if not started:
+                    started = True
+                    on_started()
+
+            try:
+                if self._play is not None:
+                    self._play(path, mark_started, cancel_event)
+                else:
+                    _play_mp3_mci(path, mark_started, cancel_event)
+            except VoiceCancelled:
+                raise
+            except Exception as exc:
+                detail = str(exc).strip() or exc.__class__.__name__
+                raise VoiceError(
+                    f"Impossibile riprodurre la voce neurale Edge: {detail}"
+                ) from exc
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+class FallbackVoiceEngine(VoiceEngine):
+    """Try engines in order, but only fall back before speech has started."""
+
+    def __init__(self, engines: list[VoiceEngine]) -> None:
+        self._engines = [engine for engine in engines if engine is not None]
+        self.name = self._engines[0].name if self._engines else "unavailable"
+
+    @property
+    def available(self) -> bool:
+        return any(getattr(engine, "available", False) for engine in self._engines)
+
+    def unavailable_reason(self) -> str:
+        reasons: list[str] = []
+        for engine in self._engines:
+            getter = getattr(engine, "unavailable_reason", None)
+            if callable(getter):
+                try:
+                    reason = str(getter()).strip()
+                except Exception:
+                    reason = ""
+                if reason and reason not in reasons:
+                    reasons.append(reason)
+        return " ".join(reasons) or "Motore voce non disponibile."
+
+    def speak(
+        self,
+        text: str,
+        on_started: Callable[[], None],
+        cancel_event: threading.Event,
+    ) -> None:
+        errors: list[str] = []
+        for engine in self._engines:
+            if not getattr(engine, "available", False):
+                continue
+            started = False
+
+            def forward_started() -> None:
+                nonlocal started
+                if started:
+                    return
+                started = True
+                on_started()
+
+            try:
+                engine.speak(text, forward_started, cancel_event)
+                return
+            except VoiceCancelled:
+                raise
+            except Exception as exc:
+                detail = str(exc).strip() or exc.__class__.__name__
+                if started:
+                    raise VoiceError(detail) from exc
+                errors.append(detail)
+        raise VoiceError(" ".join(errors) or self.unavailable_reason())
+
+
 def create_default_voice_engine() -> VoiceEngine:
-    """Pick the lightest available engine for the current system."""
+    """Use the neural Edge voice first, then the offline Windows engines."""
     if sys.platform == "win32":
-        engine = WindowsSapiEngine()
-        if engine.available:
-            return engine
-        return UnavailableVoiceEngine(engine.unavailable_reason())
+        engines: list[VoiceEngine] = [EdgeTtsEngine()]
+        natural = WindowsNaturalEngine()
+        if natural.available:
+            engines.append(natural)
+        sapi = WindowsSapiEngine()
+        if sapi.available:
+            engines.append(sapi)
+        usable = [engine for engine in engines if engine.available]
+        if len(usable) == 1:
+            return usable[0]
+        if usable:
+            return FallbackVoiceEngine(usable)
+        return UnavailableVoiceEngine(sapi.unavailable_reason())
     return UnavailableVoiceEngine()
 
 

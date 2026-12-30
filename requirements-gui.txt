@@ -1,1 +1,4 @@
 # The desktop host and server use only the Python standard library.
+# Optional neural voice (natural Italian TTS): edge-tts>=7.4,<8
+# winzi.pyw installs it automatically into %LOCALAPPDATA%\WindowsAutopilotAgent\voice_deps
+# when available; without it Winzi falls back to the offline Windows voices.
