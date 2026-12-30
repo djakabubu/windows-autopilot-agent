@@ -66,7 +66,7 @@ import urllib.request
 import uuid
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Any, Generator, Optional
+from typing import Any, Callable, Generator, Optional
 
 
 # ============================================================
@@ -1886,6 +1886,7 @@ def iter_task_events(
     vision_model: str = "",
     cancel_event: Optional[threading.Event] = None,
     step_by_step: bool = False,
+    wait_before_reasoning: Optional[Callable[[], None]] = None,
 ) -> Generator[dict[str, Any], Optional[str], list[dict[str, Any]]]:
     """Run a task and yield presentation-independent events.
 
@@ -1913,6 +1914,14 @@ def iter_task_events(
         if cancel_event and cancel_event.is_set():
             yield {"type": "stopped"}
             return messages
+        # Desktop voice integration: when a newly produced bubble had to wait
+        # behind another utterance, pause before the next reasoning step until
+        # that bubble starts playing (never until it finishes).
+        if wait_before_reasoning is not None:
+            wait_before_reasoning()
+            if cancel_event and cancel_event.is_set():
+                yield {"type": "stopped"}
+                return messages
         yield {"type": "status", "status": "thinking", "step": step, "max_steps": max_steps}
 
         active_model = model

@@ -835,5 +835,180 @@ class InteractionAndChatHelperTests(unittest.TestCase):
         self.assertFalse(instance._deciding)
 
 
+class _FakeWidget:
+    def __init__(self) -> None:
+        self.config: dict[str, object] = {}
+        self.mapped = False
+        self.pack_options: dict[str, object] = {}
+
+    def configure(self, **options) -> None:
+        self.config.update(options)
+
+    def winfo_ismapped(self) -> bool:
+        return self.mapped
+
+    def pack(self, **options) -> None:
+        self.mapped = True
+        self.pack_options = options
+
+    def pack_forget(self) -> None:
+        self.mapped = False
+
+
+def _voice_snapshot(active: bool) -> dict[str, object]:
+    if not active:
+        return {
+            "enabled": True,
+            "available": True,
+            "engine": "fake",
+            "engine_error": "",
+            "state": "idle",
+            "current": None,
+            "queue": [],
+            "queue_length": 0,
+            "last_error": "",
+        }
+    return {
+        "enabled": True,
+        "available": True,
+        "engine": "fake",
+        "engine_error": "",
+        "state": "speaking",
+        "current": {
+            "id": "v1",
+            "kind": "assistant",
+            "text": "Ciao",
+            "state": "speaking",
+        },
+        "queue": [
+            {"id": "v2", "kind": "notice", "text": "Nota", "state": "queued"},
+        ],
+        "queue_length": 1,
+        "last_error": "",
+    }
+
+
+class VoiceOverlayTests(unittest.TestCase):
+    def _overlay(self) -> overlay.WinziOverlay:
+        instance = overlay.WinziOverlay()
+        instance._root = _FakeRoot()
+        instance._minimized = True
+        instance._visible = True
+        return instance
+
+    def test_voice_state_event_makes_bubble_interactive_and_idle_releases_it(self):
+        instance = self._overlay()
+        refreshes: list[bool] = []
+        instance._refresh = lambda *args, **kwargs: refreshes.append(  # type: ignore[method-assign]
+            bool(kwargs.get("click_through", args[0] if args else True))
+        )
+        instance._handle_event({
+            "type": "voice_state",
+            "voice": _voice_snapshot(True),
+        })
+        self.assertTrue(instance._has_active_voice())
+        self.assertTrue(instance._has_pending_attention())
+        self.assertEqual(refreshes[-1], False)
+        self.assertEqual(instance._voice["current"]["text"], "Ciao")
+
+        instance._handle_event({
+            "type": "voice_state",
+            "voice": _voice_snapshot(False),
+        })
+        self.assertFalse(instance._has_active_voice())
+        self.assertFalse(instance._has_pending_attention())
+        self.assertEqual(refreshes[-1], True)
+
+    def test_snapshot_restores_active_voice_for_the_skip_control(self):
+        instance = self._overlay()
+        instance._visible = False
+        instance._refresh = lambda *args, **kwargs: None  # type: ignore[method-assign]
+        instance._apply_snapshot({
+            "ok": True,
+            "busy": True,
+            "messages": [],
+            "approval": None,
+            "continue": None,
+            "state": "speaking",
+            "voice": _voice_snapshot(True),
+        })
+        self.assertTrue(instance._has_active_voice())
+        self.assertEqual(instance._voice["current"]["id"], "v1")
+
+    def test_skip_control_posts_once_and_ignores_duplicate_clicks(self):
+        instance = self._overlay()
+        instance._visible = False
+        instance._voice = _voice_snapshot(True)
+        calls: list[tuple[str, object]] = []
+        original = overlay._request_json
+
+        def fake_request(path, body=None):
+            calls.append((path, body))
+            return {"ok": True, "voice": _voice_snapshot(False)}
+
+        overlay._request_json = fake_request  # type: ignore[assignment]
+        try:
+            instance._skip_voice()
+            self.assertEqual(calls, [("/api/voice/skip", {})])
+            self.assertFalse(instance._has_active_voice())
+
+            instance._voice = _voice_snapshot(True)
+            instance._voice_skipping = True
+            instance._skip_voice()
+            self.assertEqual(len(calls), 1)
+        finally:
+            overlay._request_json = original  # type: ignore[assignment]
+
+    def test_active_voice_keeps_bubble_clickable_and_open_until_finished(self):
+        instance = self._overlay()
+        instance._mascot = _FakeWindow()  # type: ignore[assignment]
+        instance._bubble = _FakeWindow()  # type: ignore[assignment]
+        instance._voice = _voice_snapshot(True)
+        instance._minimized = False
+        calls: list[tuple[bool, bool]] = []
+
+        def record_show(click_through: bool = True, bubble: bool = True) -> None:
+            calls.append((click_through, bubble))
+
+        instance._show = record_show  # type: ignore[method-assign]
+        instance._apply_main_window_state(True)
+        self.assertEqual(calls, [(False, True)])
+
+        instance._visible = True
+        instance._bubble_visible = True
+        instance._hide()
+        self.assertTrue(instance._bubble_visible)
+        self.assertEqual(instance._bubble.actions, [])
+
+        instance._voice = _voice_snapshot(False)
+        instance._hide()
+        self.assertFalse(instance._bubble_visible)
+        self.assertEqual(instance._bubble.actions, ["withdraw"])
+
+    def test_compact_chat_shows_and_enables_skip_voice_control(self):
+        instance = self._overlay()
+        instance._chat_window = object()
+        instance._chat_status = _FakeWidget()  # type: ignore[assignment]
+        instance._chat_dot = None
+        instance._chat_buttons = {"skip_voice": _FakeWidget()}
+        instance._chat_voice_frame = _FakeWidget()
+        instance._chat_voice_label = _FakeWidget()
+        instance._chat_footer = _FakeWidget()
+        instance._voice = _voice_snapshot(True)
+
+        instance._refresh_chat_controls()
+
+        button = instance._chat_buttons["skip_voice"]
+        self.assertEqual(button.config["state"], "normal")
+        self.assertEqual(button.config["text"], "Salta lettura")
+        self.assertTrue(instance._chat_voice_frame.mapped)
+        self.assertIn("in coda", instance._chat_voice_label.config["text"])
+
+        instance._voice = _voice_snapshot(False)
+        instance._refresh_chat_controls()
+        self.assertEqual(button.config["state"], "disabled")
+        self.assertFalse(instance._chat_voice_frame.mapped)
+
+
 if __name__ == "__main__":
     unittest.main()

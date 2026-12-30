@@ -36,6 +36,38 @@ export interface PersonalitySettings {
   limits: PersonalityLimits;
 }
 
+export type VoiceItemState = "queued" | "speaking" | "finished" | "skipped" | "failed";
+
+export interface VoiceItem {
+  id: string;
+  kind: "assistant" | "notice" | "error";
+  text: string;
+  state: VoiceItemState;
+  error?: string;
+}
+
+export interface VoiceSnapshot {
+  enabled: boolean;
+  available: boolean;
+  engine: string;
+  engine_error: string;
+  state: "idle" | "queued" | "speaking" | "finished" | "skipped" | "failed";
+  current: VoiceItem | null;
+  queue: VoiceItem[];
+  queue_length: number;
+  last_error: string;
+  last_event?: { id: string; kind: string; state: VoiceItemState } | null;
+}
+
+export interface VoiceSettings {
+  ok: boolean;
+  enabled: boolean;
+  available: boolean;
+  engine: string;
+  engine_error: string;
+  voice: VoiceSnapshot;
+}
+
 export interface ConversationMessage {
   id: string;
   kind: "user" | "assistant" | "error" | "notice" | "result";
@@ -63,6 +95,7 @@ export interface ConversationSnapshot {
   approval?: Approval | null;
   continue?: ContinueRequest | null;
   mascot_settings: MascotSettings;
+  voice?: VoiceSnapshot;
 }
 
 export interface Approval {
@@ -97,6 +130,7 @@ export interface AgentEvent {
   message?: ConversationMessage;
   settings?: MascotSettings;
   personality?: Omit<PersonalitySettings, "ok">;
+  voice?: VoiceSnapshot;
 }
 
 interface OperationResult {
@@ -108,6 +142,12 @@ interface OperationResult {
   custom?: CustomPersonality[];
   presets?: PersonalityPreset[];
   limits?: PersonalityLimits;
+  enabled?: boolean;
+  available?: boolean;
+  engine?: string;
+  engine_error?: string;
+  voice?: VoiceSnapshot;
+  skipped?: string | null;
 }
 
 interface DesktopStatus {
@@ -119,6 +159,9 @@ interface DesktopStatus {
   vision_model: string;
   mascot_settings: MascotSettings;
   personality: string;
+  voice_enabled: boolean;
+  voice_available: boolean;
+  voice?: VoiceSnapshot;
 }
 
 async function request<T>(path: string, body?: object): Promise<T> {
@@ -164,4 +207,8 @@ export const desktopApi = {
   get_personality: () => request<PersonalitySettings>("/api/settings/personality"),
   set_personality: (personality: { selected: string; custom: CustomPersonality[] }) =>
     operation("/api/settings/personality", personality),
+  get_voice_settings: () => request<VoiceSettings>("/api/settings/voice"),
+  set_voice_enabled: (enabled: boolean) =>
+    operation("/api/settings/voice", { enabled }),
+  skip_voice: () => operation("/api/voice/skip", {}),
 };

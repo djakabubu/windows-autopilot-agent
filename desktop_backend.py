@@ -15,6 +15,7 @@ from typing import Any, Optional
 import openrouter_models
 import windows_autopilot as engine
 from activity_log import write_activity_log
+from desktop_voice import VoiceCoordinator, create_default_voice_engine
 
 
 def _local_app_data() -> Path:
@@ -206,6 +207,36 @@ def save_mascot_settings(settings: dict[str, bool]) -> bool:
 
 def mascot_autonomous_enabled() -> bool:
     return bool(load_mascot_settings()["autonomous"])
+
+
+def load_voice_enabled() -> bool:
+    """Return the saved voice preference; missing or invalid means disabled."""
+    return _load_settings().get("voice_enabled") is True
+
+
+def save_voice_enabled(enabled: bool) -> bool:
+    """Persist the voice flag without touching model, mascot or personality."""
+    temp_file: Optional[Path] = None
+    try:
+        MODEL_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = _load_settings()
+        data["voice_enabled"] = bool(enabled)
+        temp_file = MODEL_SETTINGS_FILE.with_name(
+            f".{MODEL_SETTINGS_FILE.name}.{uuid.uuid4().hex}.tmp"
+        )
+        temp_file.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(temp_file, MODEL_SETTINGS_FILE)
+        return True
+    except OSError:
+        if temp_file is not None:
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
 
 
 def _empty_personality() -> dict[str, Any]:
@@ -421,7 +452,7 @@ def personality_payload(state: dict[str, Any]) -> dict[str, Any]:
 class DesktopBridge:
     """Expose a small, approval-gated API to the embedded React application."""
 
-    def __init__(self) -> None:
+    def __init__(self, voice_engine: Any = None) -> None:
         self._events: queue.Queue[dict[str, Any]] = queue.Queue()
         self._overlay_events: queue.Queue[dict[str, Any]] = queue.Queue()
         self._overlay_hidden = threading.Event()
@@ -445,6 +476,12 @@ class DesktopBridge:
         self._conversation: list[dict[str, Any]] = []
         self._model = load_saved_model()
         self._mascot_settings = load_mascot_settings()
+        self._voice_enabled = load_voice_enabled()
+        self._voice = VoiceCoordinator(
+            engine=voice_engine or create_default_voice_engine(),
+            enabled=self._voice_enabled,
+            notify=self._on_voice_event,
+        )
         self._model_catalog = openrouter_models.ModelCatalog(MODEL_CATALOG_FILE)
         self._approval_levels = set(DEFAULT_APPROVAL_LEVELS)
         self._computer_approval_levels = set(DEFAULT_APPROVAL_LEVELS)
@@ -460,6 +497,9 @@ class DesktopBridge:
                 "vision_model": engine.VISION_MODEL,
                 "mascot_settings": dict(self._mascot_settings),
                 "personality": self._personality["selected"],
+                "voice_enabled": self._voice_enabled,
+                "voice_available": self._voice.available,
+                "voice": self._voice.snapshot(),
             }
 
     def set_approval_levels(self, levels: Any) -> dict[str, Any]:
@@ -519,6 +559,73 @@ class DesktopBridge:
             self._log_activity("mascot_settings", settings=dict(updated))
         self._emit({"type": "mascot_settings", "settings": dict(updated)})
         return {"ok": True, "settings": dict(updated)}
+
+    def get_voice_settings(self) -> dict[str, Any]:
+        snapshot = self._voice.snapshot()
+        with self._lock:
+            enabled = self._voice_enabled
+        return {
+            "ok": True,
+            "enabled": enabled,
+            "available": snapshot["available"],
+            "engine": snapshot["engine"],
+            "engine_error": snapshot.get("engine_error", ""),
+            "voice": snapshot,
+        }
+
+    def set_voice_enabled(self, enabled: Any) -> dict[str, Any]:
+        if not isinstance(enabled, bool):
+            return {
+                "ok": False,
+                "error": (
+                    "Impostazione della voce non valida: indica se attivare o "
+                    "disattivare la lettura ad alta voce."
+                ),
+            }
+        with self._lock:
+            if not save_voice_enabled(enabled):
+                return {
+                    "ok": False,
+                    "error": (
+                        "Impossibile salvare l'impostazione della voce nelle "
+                        "impostazioni locali."
+                    ),
+                }
+            self._voice_enabled = enabled
+        if enabled:
+            self._voice.enable()
+        else:
+            self._voice.disable()
+        self._log_activity("voice_settings", enabled=enabled)
+        payload = self.get_voice_settings()
+        self._emit({"type": "voice_settings", "voice": payload["voice"]})
+        return payload
+
+    def get_voice_state(self) -> dict[str, Any]:
+        return {"ok": True, "voice": self._voice.snapshot()}
+
+    def skip_voice(self) -> dict[str, Any]:
+        result = self._voice.skip()
+        payload: dict[str, Any] = {
+            "ok": bool(result.get("ok", True)),
+            "skipped": result.get("skipped"),
+            "voice": result.get("voice") or self._voice.snapshot(),
+        }
+        if result.get("already_skipping"):
+            payload["already_skipping"] = True
+        if result.get("idle"):
+            payload["idle"] = True
+        return payload
+
+    def _on_voice_event(self, event: dict[str, Any]) -> None:
+        if event.get("type") == "voice_failed":
+            item = event.get("item") or {}
+            self._log_activity(
+                "voice_failed",
+                kind=item.get("kind"),
+                error=item.get("error"),
+            )
+        self._emit(dict(event))
 
     def get_personality(self) -> dict[str, Any]:
         with self._lock:
@@ -595,6 +702,7 @@ class DesktopBridge:
                 "continue": continue_request,
                 "state": self._task_state,
                 "mascot_settings": dict(self._mascot_settings),
+                "voice": self._voice.snapshot(),
             }
 
     def get_models(
@@ -801,6 +909,7 @@ class DesktopBridge:
                 "accepted": False,
             })
         self._emit({"type": "conversation_message", "message": stopped_message})
+        self._voice.enqueue("Attività fermata.", "notice")
         return {"ok": True}
 
     def shutdown(self) -> None:
@@ -813,6 +922,7 @@ class DesktopBridge:
             if self._pending_continue:
                 self._pending_continue["accepted"] = False
                 self._pending_continue["event"].set()
+        self._voice.shutdown()
 
     def _append_conversation_message(self, message: dict[str, Any]) -> dict[str, Any]:
         """Store one UI-visible message and return it (caller emits the event)."""
@@ -881,6 +991,23 @@ class DesktopBridge:
         cancel_event: threading.Event,
         step_by_step: bool = False,
     ) -> None:
+        pending_voice: dict[str, Any] = {"item": None}
+
+        def queue_voice(text: str, kind: str) -> None:
+            """Queue a user-facing bubble and remember a needed wait."""
+            item, must_wait = self._voice.enqueue(text, kind)
+            # If more than one bubble is waiting, the oldest one starts first
+            # (FIFO), so waiting for it is enough to keep the loop in order.
+            if item is not None and must_wait and pending_voice["item"] is None:
+                pending_voice["item"] = item
+
+        def wait_voice_before_reasoning() -> None:
+            """Pause only when a queued bubble has not started yet."""
+            item = pending_voice.get("item")
+            pending_voice["item"] = None
+            if item is not None:
+                self._voice.wait_started(item, cancel_event)
+
         task = engine.iter_task_events(
             prompt,
             self._messages,
@@ -894,6 +1021,7 @@ class DesktopBridge:
             vision_model=engine.VISION_MODEL,
             cancel_event=cancel_event,
             step_by_step=step_by_step,
+            wait_before_reasoning=wait_voice_before_reasoning,
         )
         try:
             event = next(task)
@@ -973,6 +1101,7 @@ class DesktopBridge:
                     text = event["message"]
                     self._record_message({"kind": "assistant", "text": text})
                     self._emit({"type": "message", "text": text})
+                    queue_voice(str(text or ""), "assistant")
                 elif event_type == "command_result":
                     self._log_activity(
                         "command_result",
@@ -1008,6 +1137,7 @@ class DesktopBridge:
                     if text:
                         self._record_message({"kind": "notice", "text": text})
                         self._emit({"type": "notice", "text": text})
+                        queue_voice(text, "notice")
                 elif event_type == "step_limit":
                     text = (
                         f"Raggiunto il limite di {event['max_steps']} passaggi. "
@@ -1015,11 +1145,13 @@ class DesktopBridge:
                     )
                     self._record_message({"kind": "notice", "text": text})
                     self._emit({"type": "notice", "text": text})
+                    queue_voice(text, "notice")
                     decision = "stop"
                 elif event_type == "error":
                     text = str(event.get("message") or "")
                     self._record_message({"kind": "error", "text": text})
                     self._emit({"type": "error", "text": text})
+                    queue_voice(text, "error")
                 elif event_type == "complete":
                     self._emit({"type": "status", "status": "success"})
                 elif event_type == "stopped":
@@ -1034,6 +1166,7 @@ class DesktopBridge:
             text = f"Errore imprevisto del backend: {exc}"
             self._record_message({"kind": "error", "text": text})
             self._emit({"type": "error", "text": text})
+            self._voice.enqueue(text, "error")
         finally:
             with self._lock:
                 if self._pending_approval:

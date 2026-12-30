@@ -396,6 +396,87 @@ class DesktopHTTPServerTests(unittest.TestCase):
             with self.server._presence_lock:
                 self.server._cancel_shutdown_timer()
 
+    def test_voice_settings_endpoints_are_forwarded_to_the_bridge(self):
+        settings_payload = {
+            "ok": True,
+            "enabled": False,
+            "available": True,
+            "engine": "windows-sapi",
+            "engine_error": "",
+            "voice": {"enabled": False, "state": "idle"},
+        }
+        self.bridge.get_voice_settings.return_value = settings_payload
+        with urlopen(f"{self.url}/api/settings/voice", timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(payload, settings_payload)
+
+        self.bridge.set_voice_enabled.return_value = {
+            **settings_payload,
+            "enabled": True,
+        }
+        request = Request(
+            f"{self.url}/api/settings/voice",
+            data=json.dumps({"enabled": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.bridge.set_voice_enabled.assert_called_once_with(True)
+
+        invalid_request = Request(
+            f"{self.url}/api/settings/voice",
+            data=json.dumps({"enabled": "yes"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with urlopen(invalid_request, timeout=2) as response:
+            json.loads(response.read().decode("utf-8"))
+        self.bridge.set_voice_enabled.assert_called_with("yes")
+
+        missing_request = Request(
+            f"{self.url}/api/settings/voice",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with urlopen(missing_request, timeout=2) as response:
+            json.loads(response.read().decode("utf-8"))
+        self.bridge.set_voice_enabled.assert_called_with(None)
+
+    def test_voice_state_and_skip_endpoints_are_forwarded(self):
+        state_payload = {
+            "ok": True,
+            "voice": {
+                "enabled": True,
+                "state": "speaking",
+                "current": {"id": "v1", "text": "Ciao", "state": "speaking"},
+                "queue": [],
+            },
+        }
+        self.bridge.get_voice_state.return_value = state_payload
+        with urlopen(f"{self.url}/api/voice", timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(payload, state_payload)
+
+        skip_payload = {
+            "ok": True,
+            "skipped": "v1",
+            "voice": {**state_payload["voice"], "state": "idle", "current": None},
+        }
+        self.bridge.skip_voice.return_value = skip_payload
+        request = Request(
+            f"{self.url}/api/voice/skip",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(payload, skip_payload)
+        self.bridge.skip_voice.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

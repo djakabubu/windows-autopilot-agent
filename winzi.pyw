@@ -101,6 +101,99 @@ def _npm_command_line(command: list[str], cwd: Path) -> tuple[str, Optional[str]
     return command_line, cwd_text
 
 
+VOICE_DEPS_RETRY_SECONDS = 24 * 60 * 60
+
+
+def _voice_deps_dir() -> Path:
+    """Folder under local app data where the optional voice package lives."""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        base = str(Path.home() / "AppData" / "Local")
+    return Path(base) / "WindowsAutopilotAgent" / "voice_deps"
+
+
+def _ensure_edge_voice_dependency() -> bool:
+    """Install edge-tts once into local app data for the neural voice.
+
+    The dependency is optional: when pip or the network is unavailable the app
+    still starts and falls back to the offline Windows voices.
+    """
+    try:
+        import edge_tts  # noqa: F401
+        return True
+    except ImportError:
+        pass
+
+    deps_dir = _voice_deps_dir()
+    if deps_dir.is_dir() and str(deps_dir) not in sys.path:
+        sys.path.insert(0, str(deps_dir))
+        try:
+            import edge_tts  # noqa: F401
+            return True
+        except ImportError:
+            pass
+
+    marker = deps_dir / ".last_install_attempt"
+    try:
+        if marker.exists() and time.time() - marker.stat().st_mtime < VOICE_DEPS_RETRY_SECONDS:
+            return False
+    except OSError:
+        pass
+
+    try:
+        deps_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(int(time.time())), encoding="utf-8")
+    except OSError:
+        write_error_log("Edge voice dependency install failed", traceback.format_exc())
+        return False
+
+    command = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "--disable-pip-version-check",
+        "--upgrade",
+        "--target",
+        str(deps_dir),
+        "edge-tts>=7.4,<8",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        write_error_log("Edge voice dependency install failed", traceback.format_exc())
+        return False
+    if result.returncode:
+        write_error_log(
+            "Edge voice dependency install failed",
+            f"Exit code {result.returncode}\n{result.stdout}\n{result.stderr}",
+        )
+        return False
+    if str(deps_dir) not in sys.path:
+        sys.path.insert(0, str(deps_dir))
+    try:
+        import edge_tts  # noqa: F401
+    except ImportError:
+        write_error_log(
+            "Edge voice dependency install failed",
+            "edge_tts is still not importable after pip install.",
+        )
+        return False
+    try:
+        marker.unlink()
+    except OSError:
+        pass
+    return True
+
+
 def _run_frontend_build(app_dir: Path) -> bool:
     ui_dir = app_dir / "ui"
     dist_index = ui_dir / "dist" / "index.html"
@@ -361,6 +454,8 @@ def launch() -> None:
 
 def main() -> None:
     _install_exception_hooks()
+    if os.name == "nt":
+        _ensure_edge_voice_dependency()
     if len(sys.argv) > 1 and sys.argv[1] == "--server":
         run_server(managed=os.environ.get(MANAGED_ENV) == "1")
     else:
