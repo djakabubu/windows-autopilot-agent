@@ -246,6 +246,100 @@ class DesktopBridgeTests(unittest.TestCase):
         raise AssertionError(f"Timed out waiting for {event_type!r}: {collected!r}")
 
 
+class ContinueFlowTests(unittest.TestCase):
+    def test_continue_request_is_exposed_and_duplicate_clicks_are_rejected(self):
+        bridge = DesktopBridge()
+        continue_event = threading.Event()
+        bridge._pending_continue = {
+            "id": "continue-id",
+            "event": continue_event,
+            "accepted": False,
+            "text": "Adesso apro Word.",
+            "step": 2,
+        }
+
+        snapshot = bridge.get_conversation_snapshot()
+        self.assertEqual(snapshot["continue"], {
+            "id": "continue-id",
+            "text": "Adesso apro Word.",
+            "step": 2,
+        })
+        self.assertFalse(bridge.respond_to_continue("stale-id")["ok"])
+        self.assertEqual(bridge.respond_to_continue("continue-id"), {"ok": True})
+        self.assertTrue(continue_event.is_set())
+        duplicate = bridge.respond_to_continue("continue-id")
+        self.assertFalse(duplicate["ok"])
+        self.assertIn("già", duplicate["error"])
+        self.assertIn({
+            "type": "continue_decided",
+            "id": "continue-id",
+            "accepted": True,
+        }, bridge.poll_overlay_events())
+
+    def test_cancel_task_unblocks_pending_continue(self):
+        bridge = DesktopBridge()
+        continue_event = threading.Event()
+        bridge._busy = True
+        bridge._cancel_event = threading.Event()
+        bridge._pending_continue = {
+            "id": "continue-id",
+            "event": continue_event,
+            "accepted": False,
+            "text": "Adesso apro Word.",
+            "step": 2,
+        }
+
+        self.assertEqual(bridge.cancel_task(), {"ok": True})
+        self.assertTrue(continue_event.is_set())
+        self.assertFalse(bridge._pending_continue["accepted"])
+        events = bridge.poll_events()
+        self.assertIn(
+            {"type": "continue_decided", "id": "continue-id", "accepted": False},
+            events,
+        )
+
+    def test_teacher_mode_waits_for_continue_and_then_runs_action(self):
+        responses = [
+            json.dumps({
+                "message": "Adesso eseguo il controllo.",
+                "wait_for_user": True,
+                "action": {"type": "shell", "command": "Get-Date", "reason": "Read the date"},
+            }),
+            json.dumps({"message": "Fatto.", "action": None}),
+        ]
+        bridge = DesktopBridge()
+        bridge._approval_levels = set()
+        self.assertTrue(bridge.set_personality({"selected": "teacher", "custom": []})["ok"])
+
+        with patch.object(engine, "OPENROUTER_API_KEY", "test-key"):
+            with patch.object(engine, "call_openrouter", side_effect=responses):
+                with patch.object(
+                    engine, "assess_command",
+                    return_value=engine.RiskAssessment("SAFE", []),
+                ):
+                    with patch.object(
+                        engine, "execute_shell_command", return_value=("ok", "", 0, 0.1),
+                    ) as execute:
+                        with patch.object(engine, "add_to_history"):
+                            self.assertTrue(bridge.start_task("Spiegami")["ok"])
+                        events = DesktopBridgeTests._wait_for_event(bridge, "continue_required")
+                        pending = next(
+                            event for event in events if event["type"] == "continue_required"
+                        )
+                        self.assertEqual(pending["text"], "Adesso eseguo il controllo.")
+                        self.assertIn("continue", bridge.get_conversation_snapshot())
+                        self.assertIsNotNone(bridge.get_conversation_snapshot()["continue"])
+                        execute.assert_not_called()
+
+                        self.assertEqual(bridge.respond_to_continue(pending["id"]), {"ok": True})
+                        events.extend(DesktopBridgeTests._wait_for_event(bridge, "task_finished"))
+                        execute.assert_called_once()
+                        self.assertEqual(
+                            [event["type"] for event in events if event["type"] == "error"],
+                            [],
+                        )
+
+
 class MascotConversationTests(unittest.TestCase):
     def test_mascot_settings_defaults_validation_and_persistence(self):
         with tempfile.TemporaryDirectory() as directory:

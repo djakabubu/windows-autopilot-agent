@@ -106,15 +106,15 @@ Open **Settings → Personalità** to choose how Winzi speaks to you. Five ready
 
 - **Predefinita** – the way Winzi speaks today: direct and concise.
 - **Bambini** – short sentences and simple words, with everyday examples for technical terms.
-- **Insegnante passo passo** – says what it is about to do and why, explains the result, then moves on to the next step.
+- **Insegnante passo passo** – explains one step at a time and shows **Avanti** when you need to read and confirm an explanation before the next action.
 - **Amichevole** – warm and friendly, but still short.
 - **Conciso** – just a few words and short lists.
 
-You can also add your own style: give it a name and write a short description of how you want Winzi to talk. Custom styles can be selected, edited and deleted. If you delete the style currently in use, Winzi goes back to **Predefinita**. Up to 20 custom styles can be saved, with a name of up to 40 characters and a description of up to 2000 characters. Empty names, duplicate names and names of ready-made styles are refused with a clear message.
+You can also add your own style: give it a name and write a short description of how you want Winzi to talk. Custom styles can be selected, edited and deleted. When creating or editing a custom style, you can enable **Tutor passo passo** to use the same step-by-step **Avanti** flow as the teacher preset. If you delete the style currently in use, Winzi goes back to **Predefinita**. Up to 20 custom styles can be saved, with a name of up to 40 characters and a description of up to 2000 characters. Empty names, duplicate names and names of ready-made styles are refused with a clear message.
 
 Your choice is saved on this device and applies to both the main window and the mascot chat from your next message. It stays selected when you close and reopen Winzi, and it cannot be changed while Winzi is working. The terminal CLI always uses the default style.
 
-A personality changes only the tone and language of Winzi's messages. It does not change what Winzi can do: safety rules, confirmation prompts, action rules and the response format stay the same. If the settings file is missing or unreadable, Winzi starts with **Predefinita**.
+Most personalities change only the tone and language of Winzi's messages. The **Insegnante passo passo** preset, and custom profiles with **Tutor passo passo** enabled, also let you follow the task one step at a time: after an explanation that needs your confirmation, Winzi shows **Avanti** and waits before the next action. Internal steps, such as looking for an application, do not pause, and the final summary does not show **Avanti**. If the action also needs a risk approval, you press **Avanti** first and then approve or reject it. Stopping or cancelling the task closes the wait and does not run the pending action. The same **Avanti** button is available in the main window and compact chat, so the task can continue without the floating bubble. If the settings file is missing or unreadable, Winzi starts with **Predefinita**.
 
 Before each screenshot the overlay hides and Winzi waits for it to disappear, so the mascot is not captured. After an approval, the action waits one second before it runs.
 
@@ -135,7 +135,7 @@ You can use the mascot without opening the main Winzi window:
 
 The compact chat is a separate Windows desktop window. The interactive overlay is also Windows-only; the main desktop preview and its requirements are described above.
 
-The overlay runs as a separate process, never activates itself or takes focus away from the window being automated, and passes mouse input through except while asking for approval. Approval requests can be accepted or rejected directly in the bubble. If Windows cannot initialize the overlay, the desktop app continues to work and records the error in the local server log.
+The overlay runs as a separate process, never activates itself or takes focus away from the window being automated, and passes mouse input through except while asking for approval or **Avanti**. Approval requests can be accepted or rejected directly in the bubble; while a step is waiting, the bubble shows the **Avanti** button. If Windows cannot initialize the overlay, the desktop app continues to work and records the error in the local server log.
 
 Server errors are recorded in `%LOCALAPPDATA%\WindowsAutopilotAgent\error.log`. Agent activity is recorded locally in `%LOCALAPPDATA%\WindowsAutopilotAgent\activity.log` as JSON Lines: prompts/replies, proposed PowerShell commands, approval decisions, command output and exit codes, plus server errors. Secrets matching the agent's redaction rules are masked; logs rotate at 5 MiB with one backup. The log is for inspection only and is not a replayable `.ps1` script. UI status and event checks run every 2 seconds.
 

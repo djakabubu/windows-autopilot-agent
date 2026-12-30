@@ -250,6 +250,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     payload.get("approvalId", ""),
                     payload.get("approved", False),
                 )
+            elif route == "/api/continue":
+                continue_id = payload.get("continueId") or payload.get("id") or ""
+                result = self.server.bridge.respond_to_continue(str(continue_id))
             elif route == "/api/overlay-ack":
                 result = self.server.bridge.acknowledge_overlay_hidden()
             elif route == "/api/conversation":

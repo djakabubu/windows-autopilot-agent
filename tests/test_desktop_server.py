@@ -220,6 +220,21 @@ class DesktopHTTPServerTests(unittest.TestCase):
             payload = json.loads(response.read().decode("utf-8"))
         self.assertEqual(payload, {"ok": True, "settings": settings})
 
+    def test_continue_endpoint_is_forwarded_to_the_bridge(self):
+        self.bridge.respond_to_continue.return_value = {"ok": True}
+        request = Request(
+            f"{self.url}/api/continue",
+            data=json.dumps({"continueId": "c1"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": self.url},
+            method="POST",
+        )
+        with urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload, {"ok": True})
+        self.bridge.respond_to_continue.assert_called_once_with("c1")
+
     def test_personality_endpoints_are_forwarded(self):
         personality = {
             "ok": True,

@@ -12,12 +12,14 @@ export interface PersonalityPreset {
   name: string;
   description: string;
   instructions: string;
+  step_by_step: boolean;
 }
 
 export interface CustomPersonality {
   id: string;
   name: string;
   instructions: string;
+  step_by_step: boolean;
 }
 
 export interface PersonalityLimits {
@@ -47,12 +49,19 @@ export interface ConversationMessage {
   imagePath?: string;
 }
 
+export interface ContinueRequest {
+  id: string;
+  text: string;
+  step?: number | null;
+}
+
 export interface ConversationSnapshot {
   ok: boolean;
   busy: boolean;
   state?: string;
   messages: ConversationMessage[];
   approval?: Approval | null;
+  continue?: ContinueRequest | null;
   mascot_settings: MascotSettings;
 }
 
@@ -70,6 +79,8 @@ export interface AgentEvent {
   status?: string;
   text?: string;
   id?: string;
+  step?: number;
+  accepted?: boolean;
   command?: string;
   reason?: string;
   risk?: string;
@@ -140,6 +151,8 @@ export const desktopApi = {
   cancel_task: () => operation("/api/task/cancel", {}),
   respond_to_approval: (approvalId: string, approved: boolean) =>
     operation("/api/approval", { approvalId, approved }),
+  respond_to_continue: (continueId: string) =>
+    operation("/api/continue", { continueId }),
   new_conversation: () => operation("/api/conversation", {}),
   set_approval_levels: (levels: string[]) => operation("/api/settings/approvals", { levels }),
   set_computer_approval_levels: (levels: string[]) =>

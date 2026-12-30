@@ -63,6 +63,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Generator, Optional
@@ -864,19 +865,25 @@ def limit_text(text: str, limit: int) -> str:
 # SYSTEM PROMPT
 # ============================================================
 
-def build_system_prompt(personality: Optional[str] = None) -> str:
+def build_system_prompt(
+    personality: Optional[str] = None,
+    step_by_step: bool = False,
+) -> str:
     """Build the system prompt with the current local context.
 
     ``personality`` is optional style instructions for user-facing messages.
     When it is missing or blank, the returned prompt is identical to the
-    default one and no PERSONALITY section is added.
+    default one and no PERSONALITY section is added. ``step_by_step`` adds
+    the optional tutor mode protocol (``wait_for_user``) only when enabled.
     """
     user = getpass.getuser()
     cwd = os.getcwd()
     os_name = platform.platform()
     py_version = platform.python_version()
     admin = is_admin()
-    personality_section = _format_personality_section(personality)
+    personality_section = _format_personality_section(
+        personality, step_by_step=step_by_step,
+    )
 
     return f"""
 You are Windows Autopilot, a technical agent working directly on a Windows machine.
@@ -1004,12 +1011,18 @@ STYLE:
 {personality_section}"""
 
 
-def _format_personality_section(personality: Optional[str]) -> str:
+def _format_personality_section(
+    personality: Optional[str],
+    step_by_step: bool = False,
+) -> str:
     """Return the optional PERSONALITY prompt section, or an empty string."""
-    if not isinstance(personality, str) or not personality.strip():
-        return ""
-    instructions = personality.strip()
-    return f"""
+    instructions = ""
+    if isinstance(personality, str) and personality.strip():
+        instructions = personality.strip()
+
+    personality_part = ""
+    if instructions:
+        personality_part = f"""
 PERSONALITY:
 - This section changes only the tone and language of user-facing messages:
   the "message" field and the final summary.
@@ -1020,6 +1033,24 @@ PERSONALITY:
 
 {instructions}
 """
+
+    if not step_by_step:
+        return personality_part
+
+    step_part = """
+STEP-BY-STEP TUTOR MODE:
+- You are a step-by-step tutor: the user must read and confirm each
+  explanation before the next action runs.
+- Add the optional boolean field "wait_for_user" to the JSON response. Keep
+  the existing "message" and "action" fields unchanged.
+- Set "wait_for_user": true when the "message" explains the next step to the
+  user and the action must wait for the user to click Avanti before running.
+- Set "wait_for_user": false (or omit it) for internal reasoning steps such as
+  looking for or focusing an application, and when "action" is null at the end.
+- The planned action is executed only after the user clicks Avanti; do not
+  describe or perform several user-facing steps in one response.
+"""
+    return personality_part + step_part
 
 
 # ============================================================
@@ -1371,6 +1402,16 @@ def _normalize_computer_action(action: dict[str, Any]) -> Optional[dict[str, Any
         return normalized
 
     raise ValueError(f"Unsupported computer action kind: {kind!r}.")
+
+
+def _wants_user_continuation(data: dict[str, Any]) -> bool:
+    """Read the optional tutor-mode wait_for_user flag from a model reply."""
+    value = data.get("wait_for_user")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "si", "sì"}
+    return False
 
 
 def normalize_agent_response(
@@ -1844,10 +1885,13 @@ def iter_task_events(
     computer_approval_levels: Optional[set[str]] = None,
     vision_model: str = "",
     cancel_event: Optional[threading.Event] = None,
+    step_by_step: bool = False,
 ) -> Generator[dict[str, Any], Optional[str], list[dict[str, Any]]]:
     """Run a task and yield presentation-independent events.
 
     Send "yes", "all", or "no" back when an approval event is yielded.
+    In step-by-step tutor mode, send "continue" or "stop" back when a
+    continue_required event is yielded.
     """
     from activity_log import write_activity_log
 
@@ -1919,6 +1963,11 @@ def iter_task_events(
             return messages
         data = parse_agent_response(raw)
         message, action, action_error = normalize_agent_response(data)
+        wait_for_user = (
+            bool(step_by_step)
+            and bool(message)
+            and _wants_user_continuation(data)
+        )
 
         if message:
             write_activity_log({
@@ -1960,6 +2009,23 @@ def iter_task_events(
         if not action:
             yield {"type": "complete"}
             return compact_messages(messages)
+
+        # Step-by-step tutor mode: pause before executing the action until the
+        # user confirms that they have read the explanation. Internal steps
+        # (wait_for_user false or omitted) continue without asking.
+        if wait_for_user and step_by_step:
+            decision = yield {
+                "type": "continue_required",
+                "id": uuid.uuid4().hex,
+                "text": message,
+                "step": step,
+            }
+            if cancel_event and cancel_event.is_set():
+                yield {"type": "stopped"}
+                return messages
+            if decision not in {"continue", "yes", "ok"}:
+                yield {"type": "stopped"}
+                return messages
 
         agent_reason = action.get("reason", "")
 

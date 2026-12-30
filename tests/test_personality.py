@@ -55,6 +55,22 @@ class SystemPromptPersonalityTests(unittest.TestCase):
         self.assertIn("personality wins only on tone and language", prompt)
         self.assertIn("staying concise and summarizing at the end are still required", prompt)
 
+    def test_step_by_step_prompt_is_added_only_when_enabled(self):
+        default_prompt = engine.build_system_prompt(
+            "Parla in modo semplice.", step_by_step=False,
+        )
+        self.assertNotIn("wait_for_user", default_prompt)
+        self.assertNotIn("STEP-BY-STEP TUTOR MODE", default_prompt)
+
+        prompt = engine.build_system_prompt(
+            "Parla in modo semplice.", step_by_step=True,
+        )
+        self.assertTrue(prompt.startswith(default_prompt))
+        self.assertIn("STEP-BY-STEP TUTOR MODE", prompt)
+        self.assertIn('"wait_for_user": true', prompt)
+        self.assertIn('"wait_for_user": false', prompt)
+        self.assertIn('the existing "message" and "action" fields unchanged', prompt)
+
     def test_five_presets_have_style_only_instructions_in_italian(self):
         self.assertEqual(
             [preset["id"] for preset in PERSONALITY_PRESETS],
@@ -64,11 +80,18 @@ class SystemPromptPersonalityTests(unittest.TestCase):
         for preset in PERSONALITY_PRESETS:
             self.assertTrue(preset["name"])
             self.assertTrue(preset["description"])
+            self.assertIsInstance(preset["step_by_step"], bool)
             if preset["id"] == "default":
                 self.assertEqual(preset["instructions"], "")
             else:
                 self.assertIn("italiano", preset["instructions"])
                 self.assertIn("PERSONALITY:", engine.build_system_prompt(preset["instructions"]))
+        self.assertTrue(next(
+            preset for preset in PERSONALITY_PRESETS if preset["id"] == "teacher"
+        )["step_by_step"])
+        self.assertFalse(next(
+            preset for preset in PERSONALITY_PRESETS if preset["id"] == "child"
+        )["step_by_step"])
 
 
 class PersonalityBridgeTests(unittest.TestCase):
@@ -297,7 +320,12 @@ class PersonalityBridgeTests(unittest.TestCase):
         payload = bridge.get_personality()
         self.assertEqual(payload["selected"], "default")
         self.assertEqual(payload["custom"], [
-            {"id": "ok-id", "name": "Valida", "instructions": "Parla piano."},
+            {
+                "id": "ok-id",
+                "name": "Valida",
+                "instructions": "Parla piano.",
+                "step_by_step": False,
+            },
         ])
         self.assertEqual(bridge.get_status()["model"], "openrouter/auto")
         self.assertNotIn("PERSONALITY:", bridge._messages[0]["content"])
@@ -347,6 +375,45 @@ class PersonalityBridgeTests(unittest.TestCase):
         self.assertIn("PERSONALITY:", captured["messages"][0]["content"])
         self.assertIn("poche parole", bridge._messages[0]["content"])
         self.assertEqual(bridge.get_status()["personality"], "concise")
+
+    def test_teacher_preset_and_custom_flag_enable_step_by_step_mode(self):
+        bridge = DesktopBridge()
+
+        self.assertTrue(bridge.set_personality({"selected": "teacher", "custom": []})["ok"])
+        self.assertIn("wait_for_user", bridge._messages[0]["content"])
+        self.assertIn("STEP-BY-STEP TUTOR MODE", bridge._messages[0]["content"])
+
+        custom = self._custom()
+        result = bridge.set_personality({
+            "selected": "custom-pirata",
+            "custom": [{**custom, "step_by_step": True}],
+        })
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["custom"][0]["step_by_step"])
+        self.assertIn("wait_for_user", bridge._messages[0]["content"])
+        self.assertIn("Parla come un pirata", bridge._messages[0]["content"])
+
+        result = bridge.set_personality({
+            "selected": "custom-pirata",
+            "custom": [custom],
+        })
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["custom"][0]["step_by_step"])
+        self.assertNotIn("wait_for_user", bridge._messages[0]["content"])
+        self.assertIn("PERSONALITY:", bridge._messages[0]["content"])
+
+        reloaded = DesktopBridge()
+        self.assertFalse(reloaded.get_personality()["custom"][0]["step_by_step"])
+        self.assertNotIn("wait_for_user", reloaded._messages[0]["content"])
+
+    def test_step_by_step_flag_must_be_boolean(self):
+        bridge = DesktopBridge()
+        result = bridge.set_personality({
+            "selected": "default",
+            "custom": [{**self._custom(), "step_by_step": "yes"}],
+        })
+        self.assertFalse(result["ok"])
+        self.assertIn("tutor passo passo", result["error"])
 
     @staticmethod
     def _wait_for_event(bridge, event_type):

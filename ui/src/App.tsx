@@ -6,6 +6,7 @@ import type { MascotState, MascotVariant } from "./mascotState";
 import type { CatalogModel } from "./modelCatalog";
 import { desktopApi } from "./api";
 import type {
+  ContinueRequest,
   ConversationMessage,
   CustomPersonality,
   MascotSettings,
@@ -269,6 +270,9 @@ function App() {
   );
   const [settingsReady, setSettingsReady] = useState(false);
   const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [pendingContinue, setPendingContinue] = useState<ContinueRequest | null>(null);
+  const [continueSending, setContinueSending] = useState(false);
+  const continueSendingRef = useRef(false);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -296,6 +300,7 @@ function App() {
     id?: string;
     name: string;
     instructions: string;
+    stepByStep: boolean;
   } | null>(null);
   const [personalityFormError, setPersonalityFormError] = useState("");
   const [personalityDeleteId, setPersonalityDeleteId] = useState<string | null>(null);
@@ -373,6 +378,9 @@ function App() {
       } else {
         setApprovals([]);
       }
+      setPendingContinue(snapshot.continue ?? null);
+      setContinueSending(false);
+      continueSendingRef.current = false;
       setReadOnly(false);
       readOnlyRef.current = false;
       setActiveConversationId(crypto.randomUUID());
@@ -503,13 +511,35 @@ function App() {
             setReadOnly(false);
             readOnlyRef.current = false;
             setApprovals([]);
+            setPendingContinue(null);
+            setContinueSending(false);
+            continueSendingRef.current = false;
             setOpenPanel(null);
             setStateWithVariant("idle");
           } else if (event.type === "mascot_settings" && event.settings) {
             setMascotSettings(event.settings);
           } else if (event.type === "personality_settings" && event.personality) {
             setPersonality({ ok: true, ...event.personality });
+          } else if (event.type === "continue_required") {
+            setPendingContinue({
+              id: event.id ?? "",
+              text: event.text ?? "",
+              step: event.step ?? null,
+            });
+            setContinueSending(false);
+            continueSendingRef.current = false;
+            setStateWithVariant("speaking");
+          } else if (event.type === "continue_decided") {
+            setPendingContinue((current) =>
+              current && current.id === event.id ? null : current,
+            );
+            setContinueSending(false);
+            continueSendingRef.current = false;
+            if (event.accepted) setStateWithVariant("acting");
           } else if (event.type === "approval") {
+            setPendingContinue(null);
+            setContinueSending(false);
+            continueSendingRef.current = false;
             const approval: Approval = {
               id: event.id ?? "",
               command: event.command ?? "",
@@ -544,6 +574,9 @@ function App() {
             cancellingRef.current = false;
             setCancelling(false);
             setApprovals([]);
+            setPendingContinue(null);
+            setContinueSending(false);
+            continueSendingRef.current = false;
           }
         });
       } catch (error) {
@@ -644,6 +677,7 @@ function App() {
     setReadOnly(true);
     setOpenPanel(null);
     setApprovals([]);
+    setPendingContinue(null);
   };
 
   const updateModel = async (event: FormEvent<HTMLFormElement>) => {
@@ -735,6 +769,28 @@ function App() {
     setStateWithVariant(approved ? "acting" : "thinking");
   };
 
+  const continueNext = async (pending: ContinueRequest) => {
+    if (continueSendingRef.current) return;
+    continueSendingRef.current = true;
+    setContinueSending(true);
+    const result = await desktopApi.respond_to_continue(pending.id);
+    if (!result.ok) {
+      continueSendingRef.current = false;
+      setContinueSending(false);
+      addMessage({
+        kind: "error",
+        text: result?.error ?? "Non è stato possibile inviare Avanti.",
+      });
+      return;
+    }
+    setPendingContinue((current) =>
+      current && current.id === pending.id ? null : current,
+    );
+    continueSendingRef.current = false;
+    setContinueSending(false);
+    setStateWithVariant("acting");
+  };
+
   const resetConversation = async () => {
     if (busy) return;
     const result = await desktopApi.new_conversation();
@@ -749,6 +805,9 @@ function App() {
     setReadOnly(false);
     readOnlyRef.current = false;
     setApprovals([]);
+    setPendingContinue(null);
+    setContinueSending(false);
+    continueSendingRef.current = false;
     setOpenPanel(null);
     setStateWithVariant("idle");
   };
@@ -809,7 +868,7 @@ function App() {
     setPersonalityError("");
     setPersonalityNotice("");
     setPersonalityFormError("");
-    setPersonalityForm({ mode: "add", name: "", instructions: "" });
+    setPersonalityForm({ mode: "add", name: "", instructions: "", stepByStep: false });
   };
 
   const openEditPersonality = (profile: CustomPersonality) => {
@@ -822,6 +881,7 @@ function App() {
       id: profile.id,
       name: profile.name,
       instructions: profile.instructions,
+      stepByStep: Boolean(profile.step_by_step),
     });
   };
 
@@ -849,10 +909,18 @@ function App() {
     }
     setPersonalityFormError("");
     const custom: CustomPersonality[] = personalityForm.mode === "add"
-      ? [...personality.custom, { id: crypto.randomUUID(), name, instructions }]
+      ? [
+          ...personality.custom,
+          {
+            id: crypto.randomUUID(),
+            name,
+            instructions,
+            step_by_step: personalityForm.stepByStep,
+          },
+        ]
       : personality.custom.map((profile) =>
           profile.id === personalityForm.id
-            ? { ...profile, name, instructions }
+            ? { ...profile, name, instructions, step_by_step: personalityForm.stepByStep }
             : profile,
         );
     const ok = await savePersonalityChange(
@@ -1049,7 +1117,29 @@ function App() {
                 </div>
               </article>
             ))}
-            {busy && approvals.length === 0 && (
+            {pendingContinue && (
+              <article className="approval-card continue-card" key={pendingContinue.id} aria-label="Passo passo: Avanti">
+                <div className="approval-title">
+                  <span className="approval-icon" aria-hidden="true">›</span>
+                  <div>
+                    <strong>Passo pronto</strong>
+                    <span>Leggi la spiegazione, poi premi Avanti per proseguire.</span>
+                  </div>
+                </div>
+                {pendingContinue.text && <p className="approval-reason">{pendingContinue.text}</p>}
+                <div className="approval-actions">
+                  <button
+                    className="primary-button"
+                    type="button"
+                    onClick={() => void continueNext(pendingContinue)}
+                    disabled={continueSending}
+                  >
+                    {continueSending ? "Invio…" : "Avanti"}
+                  </button>
+                </div>
+              </article>
+            )}
+            {busy && approvals.length === 0 && !pendingContinue && (
               <div className="working-indicator" role="status">
                 <span className="spinner" />
                 {mascotState === "acting" ? "Operazione in corso…" : "Sto preparando una risposta…"}
@@ -1189,9 +1279,10 @@ function App() {
                 <section className="settings-group personality-settings" aria-labelledby="personality-heading">
                   <h3 id="personality-heading">Personalità</h3>
                   <p>
-                    Scegli come Winzi ti parla. La personalità cambia solo tono e lingua dei
+                    Scegli come Winzi ti parla. La personalità cambia tono e lingua dei
                     messaggi: regole di sicurezza, richieste di conferma e formato delle
-                    risposte restano invariati.
+                    risposte restano invariati. La modalità tutor passo passo aggiunge il
+                    pulsante Avanti dopo ogni spiegazione.
                   </p>
                   {busy && (
                     <p className="panel-hint">Attendi la fine dell'attività per cambiare personalità.</p>
@@ -1216,7 +1307,10 @@ function App() {
                           <span className="personality-card-body">
                             <span className="personality-card-head">
                               <strong>{preset.name}</strong>
-                              {active && <span className="personality-badge">Attiva</span>}
+                              <span>
+                                {preset.step_by_step && <span className="personality-badge">Tutor passo passo</span>}
+                                {active && <span className="personality-badge">Attiva</span>}
+                              </span>
                             </span>
                             <small>{preset.description}</small>
                           </span>
@@ -1269,7 +1363,10 @@ function App() {
                                   <span className="personality-card-body">
                                     <span className="personality-card-head">
                                       <strong>{profile.name}</strong>
-                                      {active && <span className="personality-badge">Attiva</span>}
+                                      <span>
+                                        {profile.step_by_step && <span className="personality-badge">Tutor passo passo</span>}
+                                        {active && <span className="personality-badge">Attiva</span>}
+                                      </span>
                                     </span>
                                     <small>{profile.instructions}</small>
                                   </span>
@@ -1361,6 +1458,22 @@ function App() {
                           <small>
                             {personalityForm.instructions.trim().length}/{personality.limits.instructions_max_length} caratteri
                           </small>
+                          <label className="personality-check" htmlFor="personality-step-by-step">
+                            <input
+                              id="personality-step-by-step"
+                              type="checkbox"
+                              checked={personalityForm.stepByStep}
+                              onChange={(event) => setPersonalityForm({
+                                ...personalityForm,
+                                stepByStep: event.target.checked,
+                              })}
+                              disabled={personalitySaving}
+                            />
+                            <span>
+                              <strong>Tutor passo passo</strong>
+                              <small>Dopo ogni spiegazione mostra Avanti e attende un clic prima di proseguire.</small>
+                            </span>
+                          </label>
                           {personalityFormError && (
                             <p className="personality-error" role="alert">{personalityFormError}</p>
                           )}
